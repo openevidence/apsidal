@@ -1833,13 +1833,88 @@ def fit_spectral_basis_is_decoupled(
             if use_tau:
                 sv.append(t2_s)
             starts.append(np.array(sv, dtype=np.float64))
-        best_x = starts[0]
-        best_f = np.inf
+        names = [n for n, on in (("a0", use_a0), ("u", use_res), ("a1", use_a1), ("t2", use_tau)) if on]
+        dim = len(names)
+        lb_a = np.array([b[0] for b in bnds], dtype=np.float64)
+        ub_a = np.array([np.inf if b[1] is None else b[1] for b in bnds], dtype=np.float64)
+
+        def _hess(xv: np.ndarray, use_fi: bool) -> tuple[tuple[float, ...], ...]:
+            a0, u, a1, t2 = unpack(xv)
+            c, dc = _cap(a0)
+            lg_d, lg_q = ((ld + (u * c) * rd), (lq + (u * c) * rq)) if use_res else (ld, lq)
+            inv_d = 1.0 / np.maximum(a0 + a1 * lg_d + (t2 * ld2 if use_tau else 0.0), 1e-12)
+            inv_q = 1.0 / np.maximum(a0 + a1 * lg_q + (t2 * lq2 if use_tau else 0.0), 1e-12)
+            hw_d, hw_q = wn * (inv_d * inv_d), (2.0 * qn) * (inv_q * inv_q * inv_q)
+            res_d2: dict[tuple[str, str], float] = {}
+            if use_res and not use_fi:
+                xc = K * a0
+                inv1 = 1.0 / (1.0 + xc * xc)
+                d2c = (2.0 * K * K * (1.0 - 3.0 * xc * xc)) * (inv1 * inv1 * inv1)
+                rr = float(np.dot(wn * inv_d, rd) - np.dot(qn * (inv_q * inv_q), rq))
+                res_d2 = {("a0", "a0"): a1 * u * d2c * rr, ("a0", "u"): a1 * dc * rr, ("a0", "a1"): u * dc * rr, ("u", "a1"): c * rr}
+            jd, jq = [], []
+            jmap = {
+                "a0": ((1.0 + (a1 * u * dc) * rd, 1.0 + (a1 * u * dc) * rq) if use_res else (np.ones_like(ld), np.ones_like(lq))),
+                "u": ((a1 * c) * rd, (a1 * c) * rq) if use_res else (ld, lq),
+                "a1": (lg_d, lg_q),
+                "t2": (ld2, lq2),
+            }
+            jd, jq = [jmap[nm][0] for nm in names], [jmap[nm][1] for nm in names]
+            H = [[0.0] * dim for _ in range(dim)]
+            for i in range(dim):
+                hdi, hqi, ni = hw_d * jd[i], (None if use_fi else hw_q * jq[i]), names[i]
+                for j in range(i, dim):
+                    nj = names[j]
+                    hij = float(np.dot(hdi, jd[j])) if use_fi else (float(np.dot(hqi, jq[j]) - np.dot(hdi, jd[j])) + res_d2.get((ni, nj), 0.0))
+                    if ni == "a0" and nj == "a0" and has_null:
+                        inv0 = 1.0 / max(a0, 1e-12)
+                        hij += (w0_n * inv0 * inv0) if use_fi else (w0_n * (2.0 * q0_n * inv0 - 1.0) * inv0 * inv0)
+                    H[i][j] = H[j][i] = hij
+            return tuple(tuple(row) for row in H)
+
+        def _free(xv: np.ndarray, gv: np.ndarray) -> list[int]:
+            c_v = _cap(unpack(xv)[0])[0] if use_res else 1.0
+            return [i for i in range(dim) if not ((xv[i] <= lb_a[i] + 1e-13 and gv[i] >= 0.0) or (xv[i] >= ub_a[i] - 1e-13 and gv[i] <= 0.0) or (names[i] == "u" and c_v == 0.0))]
+
+        def _polish(x_in: np.ndarray) -> tuple[np.ndarray, float]:
+            # L-BFGS-B stops on ftol (~1e-15), leaving O(sqrt(ftol)) ~ 1e-8 parameter jitter;
+            # polish with projected exact Newton (iteration cap and step rule of fit_spectral_basis_is) to the same 1e-13 gtol.
+            xv = np.clip(x_in.astype(np.float64, copy=True), lb_a, ub_a)
+            f_cur, g_cur = fg(xv)
+            for _ in range(30 if use_res else 25):
+                fidx = _free(xv, g_cur)
+                if not fidx or max(abs(float(g_cur[i])) for i in fidx) < 1e-13:
+                    break
+                gt = tuple(float(v) for v in g_cur)
+                sf = _solve_spd_small(_hess(xv, False), gt, fidx)
+                if sf is None or sum(gt[i] * sv for i, sv in zip(fidx, sf)) >= 0.0:
+                    sf = _solve_spd_small(_hess(xv, True), gt, fidx)
+                    if sf is None:
+                        break
+                step = np.zeros(dim, dtype=np.float64)
+                for idx_i, sv in zip(fidx, sf):
+                    step[idx_i] = sv
+                alpha, accepted = 1.0, False
+                while alpha > 1e-8:
+                    xn = np.clip(xv + alpha * step, lb_a, ub_a)
+                    fn, gn = fg(xn)
+                    if np.all(np.isfinite(gn)) and (
+                        fn <= f_cur - 1e-15 or (fn <= f_cur + 1e-14 * max(1.0, abs(f_cur)) and float(np.max(np.abs(xn - xv))) < 1e-7)
+                    ):
+                        xv, f_cur, g_cur, accepted = xn, fn, gn, True
+                        break
+                    alpha *= 0.5
+                if not accepted:
+                    break
+            return xv, f_cur
+
+        best_x, best_f = starts[0], np.inf
         for x0 in starts:
             r = minimize(fg, x0, jac=True, method="L-BFGS-B", bounds=bnds, options={"maxiter": 80, "ftol": 1e-15, "gtol": 1e-13})
-            if np.all(np.isfinite(r.x)) and float(r.fun) < best_f:
-                best_f = float(r.fun)
-                best_x = r.x
+            if np.all(np.isfinite(r.x)):
+                xp, fp = _polish(r.x)
+                if fp < best_f:
+                    best_x, best_f = xp, fp
         a0, u, a1, t2 = unpack(best_x)
         c_v, _ = _cap(a0)
         ar = (u * c_v * a1) if use_res else 0.0

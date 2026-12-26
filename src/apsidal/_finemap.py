@@ -2191,7 +2191,9 @@ def _solve_single_locus_lanczos(
             q_terms,
             p_tot=float(p),
             lam_min_raw=spec.lam_min_raw,
-            allow_tau=allow_tau,
+            # Init/Phase 1 (allow_tau=False) still fits tau2*lam^2 as a nuisance term, matching
+            # _estimate_noise_4, so unmodeled causal signal does not inflate the noise floor a1.
+            allow_tau=True,
             allow_res=allow_res,
             apply_tau_lr_shrink=apply_tau_lr_shrink,
         )

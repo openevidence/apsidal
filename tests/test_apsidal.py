@@ -3056,6 +3056,81 @@ def test_v010_r2_lanczos_post_c0_mismatch_parity():
     assert float(np.max(np.abs(r_p.pip[inv] - r_sp.pip))) < 1e-10
 
 
+def test_lanczos_phase1_noise_fit_keeps_nuisance_tau2_like_dense():
+    # Init/Phase 1 must fit tau2*lam^2 as a nuisance term on the Lanczos route too; otherwise
+    # unmodeled causal signal inflates the noise floor and Phase 2 absorbs signals into tau2_inf.
+    import scipy.linalg as sla
+    import scipy.sparse as sp
+    from apsidal._spectral import clear_ld_cache, prepare_spectral_ld
+
+    p, bw = 2900, 12
+    lag = np.arange(bw)
+    c = 0.8 * 0.95**lag * (1.0 - lag / bw)
+    c[0] = 1.0
+    offs = range(1 - bw, bw)
+    R = sp.csr_matrix(sp.diags([np.full(p - abs(k), c[abs(k)]) for k in offs], list(offs), shape=(p, p)))
+    ch = sla.cholesky_banded(np.repeat(c[:, None], p, axis=1), lower=True)
+    L = sp.diags([ch[k, : p - k] for k in range(bw)], [-k for k in range(bw)], shape=(p, p), format="csr")
+    g = np.random.default_rng(17)
+    causal = np.sort(g.choice(np.arange(20, p - 20, 60), 6, replace=False))
+    b = np.zeros(p)
+    b[causal] = 5.5 * g.choice([-1, 1], 6)
+    b += 0.1 * g.standard_normal(p)
+    z = R @ b + L @ g.standard_normal(p)
+
+    clear_ld_cache()
+    assert prepare_spectral_ld(R, n_threads=2).is_lanczos
+    r_sp = apsidal.finemap(z, R, n_threads=2)
+    clear_ld_cache()
+    r_dn = apsidal.finemap(z, R.toarray(), n_threads=2)
+    clear_ld_cache()
+
+    cs_sp = [set(cs["indices"]) for cs in r_sp.credible_sets]
+    assert len(cs_sp) == len(r_dn.credible_sets) == 4
+    assert all(cs & set(causal) for cs in cs_sp)
+    assert float(np.max(np.abs(r_sp.pip - r_dn.pip))) < 0.01
+    assert abs(r_sp.tau2_inf - r_dn.tau2_inf) < 1e-3
+
+
+def test_fit_spectral_basis_is_decoupled_newton_polish_precision():
+    # Projected exact Newton polish removes O(sqrt(ftol)) ~ 1e-8 L-BFGS-B parameter jitter.
+    from apsidal._spectral import fit_spectral_basis_is_decoupled
+
+    g = np.random.default_rng(2026)
+    ld, wd = np.geomspace(0.05, 8.0, 48), np.full(48, 2829.0 / 48.0)
+    q_terms = []
+    for _ in range(12):
+        lq = np.geomspace(0.05, 8.0, 32) * g.uniform(0.95, 1.05, 32)
+        q_terms.append((lq, (2829.0 / 384.0) * (0.08 + 1.12 * lq + 0.015 * lq * lq) * g.uniform(0.7, 1.3, 32)))
+    ref = fit_spectral_basis_is_decoupled(ld, wd, q_terms, p_tot=2829.0)
+    spread = max(
+        float(np.max(np.abs(fit_spectral_basis_is_decoupled(
+            ld, wd,
+            [(q_terms[k][0], q_terms[k][1] * (1.0 + g.normal(0.0, 1e-15, q_terms[k][1].shape))) for k in g.permutation(len(q_terms))],
+            p_tot=2829.0,
+        ) - ref)))
+        for _ in range(10)
+    )
+    assert spread < 1e-12
+
+
+def test_fit_spectral_basis_is_decoupled_polish_converges_like_dense():
+    # Needs both the 30-iteration cap and the step rule of fit_spectral_basis_is.
+    from apsidal._spectral import fit_spectral_basis_is_decoupled
+
+    g = np.random.default_rng(674)
+    lam, wd = np.geomspace(0.2, 3.0, 24), np.full(24, 2829.0 / 24.0)
+    q_terms = []
+    for _ in range(6):
+        lq = lam * g.uniform(0.95, 1.05, 24)
+        q_terms.append((lq, (2829.0 / 144.0) * (0.01 + 1.12 * lq + 0.015 * lq * lq) * g.uniform(0.4, 1.6, 24)))
+    ref = fit_spectral_basis_is_decoupled(lam, wd, q_terms, p_tot=2829.0)
+    for _ in range(10):
+        jittered = [(q_terms[k][0], q_terms[k][1] * (1.0 + g.normal(0.0, 1e-15, 24))) for k in g.permutation(6)]
+        fit = fit_spectral_basis_is_decoupled(lam, wd, jittered, p_tot=2829.0)
+        assert float(np.max(np.abs(np.subtract(fit, ref)))) < 1e-12
+
+
 def test_v010_r2_linear_operator_full_rank_no_trim_ties_crash():
     # Full-rank LinearOperator at p=2,600 finishes cleanly via exact dense crossover without _trim_ties IndexError.
     import scipy.sparse as sp
