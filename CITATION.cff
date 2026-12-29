@@ -2,8 +2,8 @@ cff-version: 1.2.0
 title: "APSIDAL: Zero-tuning-knob, LD-mismatch-robust statistical fine-mapping, empirical-Bayes multi-trait colocalization, and variant-to-gene linking"
 message: "If you use APSIDAL in your research, please cite this software."
 type: software
-version: 0.17.1
-date-released: 2026-12-28
+version: 0.18.0
+date-released: 2026-12-29
 license: Apache-2.0
 repository-code: "https://github.com/openevidence/apsidal"
 authors:

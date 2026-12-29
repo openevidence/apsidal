@@ -23,7 +23,7 @@ from scipy.linalg import solve_triangular
 from scipy.linalg.lapack import dpstrf, dtrtri
 
 from ._native import get_library
-from ._pbx import PbxReader, is_pbx_source, read_pbx_expression
+from ._pbx import PbxReader, is_pbx_source, read_pbx_expression, validate_pbx_genotype_alignment
 from ._types import FineMapResult
 from ._spectral import validate_runtime_args
 
@@ -1456,7 +1456,7 @@ def finemap_insample(
             diag_extra={
                 "noise": float(out_raw["noise"]), "people": float(out_raw["people"]), "unseen": float(out_raw["unseen"]),
                 "rank": int(out_raw["rank"]), "signals": sigs_orig, "number": out_raw["number"].tolist(),
-                "pip_se": float(out_raw["error"]), "record": rec_p,
+                "pip_se": float(out_raw["error"]), "record": rec_p, "reference_ld_suspected": False,
             },
         )
 
@@ -1507,7 +1507,7 @@ def finemap_insample(
         diag_extra={
             "noise": noise_est, "people": math.inf, "unseen": 0.0, "rank": int(D_obj.N),
             "signals": sigs_orig, "number": out_raw["number"].tolist(),
-            "pip_se": float(out_raw["error"]), "record": rec_out,
+            "pip_se": float(out_raw["error"]), "record": rec_out, "reference_ld_suspected": bool(noise_est > 2.0),
         },
     )
 
@@ -1557,6 +1557,10 @@ def finemap_qtl(
             if len(s_ids) != X_a.shape[0]:
                 raise ValueError(f"sample_ids length {len(s_ids)} != X rows {X_a.shape[0]}")
         # Pass donors=s_ids directly so Blom rank-INT & categorical covariates compute strictly over genotyped samples!
+        validate_pbx_genotype_alignment(
+            y, donor_col=donor_col, sample_ids=(sample_ids if sample_ids is not None else donors),
+            cell_type_col=cell_type_col, cell_type=cell_type, cell_mask=cell_mask,
+        )
         pbx_ex = read_pbx_expression(
             y, gene=gene, donor_col=donor_col, cell_type_col=cell_type_col,
             cell_type=cell_type, cell_mask=cell_mask, covariate_cols=covariate_cols,

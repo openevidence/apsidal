@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.18.0] - 2026-12-29
+
+### Added & Improved
+- **Exact column-contraction factored Chow-Liu MST (`apsidal_core.cpp`, `Reference.tree()`):** Replaced the previous multi-pass slab Boruvka/top-k path with an exact column-contraction factored MST honoring `n_threads` (`2.82x` faster tree construction `5.90 -> 2.09 s` and `3.31x` lower tree peak RSS `841.1 -> 254.0 MiB` at `p = 50,000, rank = 50`, end-to-end `19.23 -> 15.80 s`, `1t == 8t` exact, `0.0` Kruskal weight gap) plus zero-OOM tiled `min_abs_block()` purity scoring; removed the two orphaned C++ slab helpers.
+- **Noisy-OR + log-length-balanced variant-to-gene linking (`apsidal._link`):** Updated `link_genes()` to aggregate multi-variant evidence via Noisy-OR with smooth log-length body balancing (`0.6467 -> 1.0000` on the 300-locus long-intronic/3'UTR/short-vs-mega stress suite, `+35.3 pp`; `0.3333 -> 0.8967` on tight close-rival stress; `0.0` variant, gene, and duplicated-tissue permutation drift).
+- **In-sample reference-LD diagnostic (`finemap_insample()`):** Added `diagnostics["reference_ld_suspected"]` flagging likely mismatched external LD panels passed to `finemap_insample()`.
+
+### Fixed (Including Breaking `.pbx` Safety Guard)
+- **Mandatory `.pbx` donor alignment & anti-pseudoreplication (`apsidal._pbx`, `_insample.py`, `_api.py`):** Passing a `.pbx` input with `donor_col` now requires explicit `sample_ids` (preventing silent lexicographic genotype-row scrambling); passing a multi-cell-per-donor `.pbx` without `donor_col` (including multi-label `cell_type` sequences) now raises `ValueError`; duplicate `gene/name` or `gene/id` lookups raise `PbxError`; and `read_pbx_expression(..., donor_col=None)` hoists `reader.barcodes()` out of the per-cell loop (`O(n_cells)` instead of `O(n_cells^2)`, `2.05 s` on 48,772-cell `SRR37077292.pbx`).
+- **Bit-exact fine-mapping & colocalization parity:** `0.000000e+00` drift vs `v0.17.1` across all 12 `open_eval --mode full` metrics and all 1,850 colocalization pairs (`POOLED_360` AUROC `0.8929`, `75` TP@0.50, `34` TP@0.80, `0` FP, `5/1,250` H4, `0/1,250` H3, `lbf5` `p1_per_snp`-invariance `1.78e-15`).
+
 ## [0.17.1] - 2026-12-28
 
 ### Added

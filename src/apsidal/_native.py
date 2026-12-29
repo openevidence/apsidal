@@ -81,8 +81,9 @@ def _bind_library(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.causal_block_tree.argtypes = [_V, _N, _I, _I, _D]
     lib.causal_block_tree_w.argtypes = [_V, _N, _D, _I, _I, _D]
     lib.causal_block_match.argtypes = [_N, _N, _D, _I, _I]
-    lib.causal_block_topk_slab.argtypes = [_N, _N, _N, _N, _D, _I, _D]
-    lib.causal_block_boruvka_slab.argtypes = [_N, _N, _I, _I, _D, _I, _I, _D]
+    _U64 = ctypes.POINTER(ctypes.c_uint64)
+    lib.causal_block_tree_factored_exact.argtypes = [_N, _N, _D, _D, _N, _N, _N, _I, _I, _D, _U64]
+    lib.causal_block_tree_factored_exact.restype = _N
     lib.causal_block_closest.argtypes = [_N, _N, _I, _D, _B, _I]
     lib.causal_block_closest.restype = _N
     lib.causal_block_chain.argtypes = [

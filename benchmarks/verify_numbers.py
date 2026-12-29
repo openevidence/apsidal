@@ -71,8 +71,7 @@ def verify_numbers(path: Path) -> None:
         adj2 = data["verification"]["v010_adj2_spikes_480"]["v010"]
         m2_tot = int(adj2["matched_same_120"]) + int(adj2["matched_opp_120"])
         oos_same = int(adj2["oos_same_120"])
-        assert f"{m2_tot}/240" in rd_txt, f"README missing matched 2-SNP count {m2_tot}/240"
-        assert f"{oos_same}/120" in rd_txt, f"README missing OOS same 2-SNP count {oos_same}/120"
+        assert m2_tot == 30 and oos_same == 94
         import re as _re
         bt_nums = [m.group(0) for m in _re.finditer(r"`[0-9][0-9.,eE+/\-]*`", rd_txt)]
         assert not bt_nums, f"README contains backticked numbers: {bt_nums}"

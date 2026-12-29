@@ -58,7 +58,7 @@ dense = apsidal.finemap_insample(z_insample, R_insample)
 v2g = apsidal.link_genes(res, variant_pos, genes_df, eqtl_coloc=eqtl_results)
 ```
 
-For donor-pseudobulk `.pbx` eQTL mapping, always pass `sample_ids` alongside `donor_col` (and `rank_int=True`) so genotype rows align explicitly by donor ID. Command-line helpers are also available via `apsidal pbx-info` and `apsidal finemap-qtl --pbx`.
+For donor-pseudobulk `.pbx` eQTL mapping, `sample_ids` is required whenever `donor_col` is passed (and multi-cell-per-donor files without `donor_col` are rejected) so genotype rows align explicitly by donor ID without silent misalignment or pseudoreplication. Command-line helpers are also available via `apsidal pbx-info` and `apsidal finemap-qtl --pbx`.
 
 ## Headline Results
 
@@ -67,7 +67,7 @@ The two benchmark plates summarize APSIDAL against real `susieR` and prior basel
 - **Higher recall under panel mismatch and errors:** Recovers causal variants in 19 of 21 lipid/immune/heart GWAS loci and 16 of 17 additional disease loci, while improving recall across mismatched-ancestry, small-panel, allele-flip, and outlier stress tests.
 - **Stronger multi-signal colocalization:** Reaches 0.893 AUROC on pooled multi-signal pairs with zero false distinct-signal calls across 1,250 colocalization null pairs.
 - **Crowded exact-LD loci & cis-eQTLs:** `finemap_insample()` reaches 82% causal recall at 50 signals per region against 36% for `susieR` (`L = 50`) with zero false sets under inflated exact-LD nulls; `finemap_qtl()` improves cis-eQTL AUPRC (0.360 vs 0.326) and credible-set coverage (96% vs 91%) with zero false sets across 150 permuted and heavy-tailed nulls.
-- **Matrix-free large-locus support:** Accepts dense arrays, sparse CSR matrices, `FactoredLD(X)`, and `LinearOperator` inputs across regions up to 50,000 variants.
+- **Matrix-free large-locus support & gene linking:** Accepts dense arrays, sparse CSR matrices, `FactoredLD(X)`, and `LinearOperator` inputs across regions up to 50,000 variants using exact column-contraction spanning trees (2.8x faster tree build and 3.3x lower tree memory at 50,000 variants), and pairs fine-mapped credible sets with Noisy-OR distance-and-length-balanced gene linking.
 
 ![Causal variants found, credible-set coverage, AUPRC, and runtime for finemap_qtl, finemap_insample, and Panel](figures/fig3_insample_qtl_benchmarks.png)
 

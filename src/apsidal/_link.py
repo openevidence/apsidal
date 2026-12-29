@@ -280,22 +280,23 @@ def link_genes(
         raise ValueError(f"is_exon shape {exon_arr.shape} != ({p},)")
 
     # Variant-level evidence log-odds matrix E[g, j]
-    # 1. Two-mechanism 3D Gaussian-polymer contact mixture (exponent 2 * decay = 1.5,
-    #    chromatin contact scale d0 = 10 kb): equal mixture of promoter (TSS) contact
-    #    and Flory-gyration length-normalized gene-body contact (1 + L_g/d0)^(-1/2).
+    # 1. Two-mechanism 3D Gaussian-polymer Noisy-OR contact model (exponent 2 * decay = 1.5,
+    #    chromatin contact scale d0 = 10 kb): w_tss + w_body - w_tss * w_body combining
+    #    promoter (TSS) contact with log-length-normalized gene-body contact 1 / (1 + 0.5 * log1p(L_g / d0)).
     #    Falls back seamlessly to pure TSS contact when start/end are absent (L_g = 0),
     #    and is continuous across all gene boundaries.
     d0 = 10_000.0
     decay = 0.75
     poly_exp = 2.0 * decay
-    len_norm = np.sqrt(1.0 + g_len / d0)[:, None]
+    len_norm = (1.0 + 0.5 * np.log1p(g_len / d0))[:, None]
 
     def _polymer_log_dist(coords: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         dt = np.abs(coords[None, :] - g_tss[:, None])
         db = np.maximum(0.0, np.maximum(g_lo[:, None] - coords[None, :], coords[None, :] - g_hi[:, None]))
         w_tss = (1.0 + dt / d0) ** (-poly_exp)
         w_body = ((1.0 + db / d0) ** (-poly_exp)) / len_norm
-        return np.log(np.maximum(0.5 * (w_tss + w_body), 1e-300)), dt, db
+        w_contact = w_tss + w_body - w_tss * w_body
+        return np.log(np.maximum(w_contact, 1e-300)), dt, db
 
     log_dist, d_tss, d_body = _polymer_log_dist(pos)
     in_body = d_body == 0.0
@@ -641,12 +642,12 @@ def link_genes(
             w_j = alpha[comp, idx]
         else:
             w_j = pip[idx]
-        w_sum = float(np.sum(w_j))
+        w_sum = math.fsum(sorted(w_j.tolist()))
         if w_sum <= 1e-12:
             w_j = np.full(len(idx), 1.0 / len(idx))
         else:
             w_j = w_j / w_sum
-        p_g_cs = np.sum(p_g_given_j[:, idx] * w_j[None, :], axis=1)
+        p_g_cs = np.array([math.fsum(sorted((p_g_given_j[g, idx] * w_j).tolist())) for g in range(G)], dtype=np.float64)
         cs_attributions.append({
             "cs_index": int(cs_i),
             "component": comp,
@@ -657,10 +658,10 @@ def link_genes(
 
     # Locus-level gene posterior via exact law of total probability over mutually exclusive
     # variants within a credible set, normalized by max(1.0, pip_sum) when multiple signals exist.
-    pip_sum = float(np.sum(pip))
+    pip_sum = math.fsum(sorted(pip.tolist()))
     if pip_sum > 1e-12:
-        post_g = np.sum(p_g_given_j * pip[None, :], axis=1) / max(1.0, pip_sum)
-        log_ev_g = np.sum(logits_gj * pip[None, :], axis=1) / pip_sum
+        post_g = np.array([math.fsum(sorted((p_g_given_j[g] * pip).tolist())) for g in range(G)], dtype=np.float64) / max(1.0, pip_sum)
+        log_ev_g = np.array([math.fsum(sorted((logits_gj[g] * pip).tolist())) for g in range(G)], dtype=np.float64) / pip_sum
     else:
         post_g = np.zeros(G, dtype=np.float64)
         log_ev_g = np.zeros(G, dtype=np.float64)

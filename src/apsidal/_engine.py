@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import os
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -213,6 +214,22 @@ class Reference:
             return r
         return np.clip(r, -1.0, 1.0)
 
+    def min_abs_block(self, idx: np.ndarray) -> float:
+        idx_a = np.asarray(idx, dtype=np.intp)
+        m = int(idx_a.size)
+        if m <= 1:
+            return 1.0
+        if self.X is not None and m > 512:
+            # Exact O(256 * m) RAM streaming min(|X[o] @ X[o].T|) — zero densification OOM on huge CSs!
+            Xo = self.X[idx_a]
+            mn = 1.0
+            for a in range(0, m, 256):
+                mn = min(mn, float(np.abs(np.clip(Xo[a : a + 256] @ Xo.T, -1.0, 1.0)).min()))
+                if mn <= 1e-12:
+                    return mn
+            return mn
+        return float(np.abs(self.block(idx_a)).min())
+
     def block(self, o: np.ndarray) -> np.ndarray:
         idx = np.asarray(o, dtype=np.int64)
         if self.dense is not None:
@@ -292,7 +309,7 @@ class Reference:
         self.keep.append((order, back, sign))
         return _V(library().causal_block_open(self.p, *raw, *xy, n, _i(order), _i(back), _d(sign), 0 if square else 1))
 
-    def tree(self, h, order: np.ndarray, sign: np.ndarray, root: int, block: int = 128, own_o: np.ndarray | None = None):
+    def tree(self, h, order: np.ndarray, sign: np.ndarray, root: int, block: int = 128, own_o: np.ndarray | None = None, n_threads: int | None = None):
         parent = np.zeros(self.p, dtype=np.int32)
         visit = np.zeros(self.p, dtype=np.int32)
         link = np.zeros(self.p, dtype=np.float64)
@@ -301,118 +318,23 @@ class Reference:
         if self.X is None or self.p <= block:
             L.causal_block_tree_w(h, root, _d(own_o) if has_own else _D(), _i(parent), _i(visit), _d(link))
             return parent, visit, link
-        # Verified 1-pass BLAS DGEMM (B=512 slabs) + OpenMP Top-16 Kruskal + exact Boruvka MST (15.6x faster on 10k!)
+        # Exact complete-graph column-contraction MST (panel_forest::ordered_forest):
+        # O(p) RAM (~18 MiB at p=50,000, 8t), 1t == Nt bit-exact, 0.0 gap to exact Kruskal!
         p = self.p
         Xo = np.ascontiguousarray(self.X[order] * sign[:, None], dtype=np.float64)
-        K = min(16, max(p - 1, 1))
-        slab_b = 512
-        all_v = np.empty((p, K), dtype=np.int32)
-        all_w = np.empty((p, K), dtype=np.float64)
-        for a in range(0, p, slab_b):
-            b = min(a + slab_b, p)
-            S = np.ascontiguousarray(np.clip(Xo[a:b] @ Xo.T, -1.0, 1.0), dtype=np.float64)
-            if has_own:
-                oa = own_o[a:b, None]
-                ob = own_o[None, :]
-                S *= np.sqrt((1.0 + np.minimum(oa, ob)) / (1.0 + np.maximum(oa, ob)))
-            L.causal_block_topk_slab(b - a, p, a, K, _d(S), _i(all_v[a:b]), _d(all_w[a:b]))
-        u_arr = np.repeat(np.arange(p, dtype=np.int32), K)
-        v_arr = all_v.ravel()
-        w_arr = all_w.ravel()
-        valid_e = (v_arr >= 0) & (w_arr > 0.0)
-        u_arr, v_arr, w_arr = u_arr[valid_e], v_arr[valid_e], w_arr[valid_e]
-        e_ord = np.argsort(-w_arr, kind="mergesort")
-        dsu = list(range(p))
-
-        def _fnd(x: int) -> int:
-            while dsu[x] != x:
-                dsu[x] = dsu[dsu[x]]
-                x = dsu[x]
-            return x
-
-        adj: list[list[tuple[int, float]]] = [[] for _ in range(p)]
-        n_edges = 0
-        for idx_e in e_ord:
-            if n_edges == p - 1:
-                break
-            uu = int(u_arr[idx_e])
-            vv = int(v_arr[idx_e])
-            ru = _fnd(uu)
-            rv = _fnd(vv)
-            if ru != rv:
-                dsu[rv] = ru
-                ww = float(w_arr[idx_e])
-                adj[uu].append((vv, ww))
-                adj[vv].append((uu, ww))
-                n_edges += 1
-        while n_edges < p - 1:
-            comp = np.array([_fnd(i) for i in range(p)], dtype=np.int32)
-            uniq, counts = np.unique(comp, return_counts=True)
-            if len(uniq) <= 1:
-                break
-            giant = int(uniq[int(np.argmax(counts))])
-            need_rows = np.flatnonzero(comp != giant).astype(np.int32)
-            bu = np.empty(len(need_rows), dtype=np.int32)
-            bv = np.empty(len(need_rows), dtype=np.int32)
-            bw = np.empty(len(need_rows), dtype=np.float64)
-            for a in range(0, len(need_rows), slab_b):
-                b = min(a + slab_b, len(need_rows))
-                sub = need_rows[a:b]
-                S = np.ascontiguousarray(np.clip(Xo[sub] @ Xo.T, -1.0, 1.0), dtype=np.float64)
-                if has_own:
-                    oa = own_o[sub, None]
-                    ob = own_o[None, :]
-                    S *= np.sqrt((1.0 + np.minimum(oa, ob)) / (1.0 + np.maximum(oa, ob)))
-                L.causal_block_boruvka_slab(len(sub), p, _i(sub), _i(comp), _d(S), _i(bu[a:b]), _i(bv[a:b]), _d(bw[a:b]))
-            best_per_c: dict[int, tuple[float, int, int]] = {}
-            for uu_i, vv_i, ww_i in zip(bu, bv, bw):
-                if vv_i < 0 or float(ww_i) <= 0.0:
-                    continue
-                cu = int(comp[uu_i])
-                ww_f = float(ww_i)
-                prev = best_per_c.get(cu)
-                if prev is None or ww_f > prev[0]:
-                    best_per_c[cu] = (ww_f, int(uu_i), int(vv_i))
-            if not best_per_c:
-                break
-            merged = False
-            for ww_f, uu_i, vv_i in sorted(best_per_c.values(), key=lambda t: -t[0]):
-                ru = _fnd(uu_i)
-                rv = _fnd(vv_i)
-                if ru != rv:
-                    dsu[rv] = ru
-                    adj[uu_i].append((vv_i, ww_f))
-                    adj[vv_i].append((uu_i, ww_f))
-                    n_edges += 1
-                    merged = True
-            if not merged:
-                break
-        parent.fill(-1)
-        link.fill(0.0)
-        seen = bytearray(p)
-        head = 0
-        tail = 0
-
-        def _bfs(start: int) -> None:
-            nonlocal head, tail
-            seen[start] = 1
-            visit[tail] = start
-            tail += 1
-            while head < tail:
-                cur = int(visit[head])
-                head += 1
-                for nb, _ in adj[cur]:
-                    if not seen[nb]:
-                        seen[nb] = 1
-                        parent[nb] = cur
-                        link[nb] = float(np.clip(Xo[cur] @ Xo[nb], -1.0, 1.0))
-                        visit[tail] = nb
-                        tail += 1
-
-        _bfs(int(root))
-        for i in range(p):
-            if not seen[i]:
-                _bfs(i)
+        rank = int(Xo.shape[1])
+        trace = np.zeros(8, dtype=np.uint64)
+        if n_threads is not None and int(n_threads) > 0:
+            n_t = int(n_threads)
+        else:
+            env_t = os.environ.get("OMP_NUM_THREADS", "")
+            n_t = int(env_t) if env_t.isdigit() and int(env_t) > 0 else max(1, min(os.cpu_count() or 1, 8))
+        rc = int(L.causal_block_tree_factored_exact(
+            p, rank, _d(Xo), _d(own_o) if has_own else _D(), int(root), 64, n_t,
+            _i(parent), _i(visit), _d(link), trace.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+        ))
+        if rc != 0:
+            raise RuntimeError(f"causal_block_tree_factored_exact failed with code {rc}")
         return parent, visit, link
 
     def tree_python(self, order: np.ndarray, sign: np.ndarray, root: int, own_o: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -521,107 +443,31 @@ class Reference:
                 cur = int(np.argmax(np.where(in_t, -2.0, best_w)))
             return parent, visit, link
 
-        # Genotypes(X) in pure NumPy: exact Prim for p<=512 (bit-identical to Dense R!), slabbed top-16 Kruskal for p>512!
+        # Genotypes(X) in pure NumPy: exact O(p)-RAM matrix-free Prim maximum spanning tree for ALL p!
         assert self.X is not None
-        Xo = self.X[order] * sign[:, None]
-        if p <= 512:
-            Ro = np.clip(Xo @ Xo.T, -1.0, 1.0)
-            np.fill_diagonal(Ro, 1.0)
-            in_t = np.zeros(p, dtype=bool)
-            best_w = np.full(p, -1.0, dtype=np.float64)
-            best_p = np.full(p, -1, dtype=np.int32)
-            cur = int(root)
-            for step in range(p):
-                in_t[cur] = True
-                visit[step] = cur
-                if step > 0 and best_w[cur] > 1e-12:
-                    parent[cur] = best_p[cur]
-                    link[cur] = float(np.clip(Ro[cur, best_p[cur]], -1.0, 1.0))
-                if step + 1 == p:
-                    break
-                row_a = np.abs(Ro[cur])
-                if own_o is not None and float(np.max(own_o)) > 0.0:
-                    oc = float(own_o[cur])
-                    row_a = row_a * np.sqrt((1.0 + np.minimum(own_o, oc)) / (1.0 + np.maximum(own_o, oc)))
-                upd = (~in_t) & (row_a > best_w)
-                best_w[upd] = row_a[upd]
-                best_p[upd] = cur
-                cur = int(np.argmax(np.where(in_t, -2.0, best_w)))
-            return parent, visit, link
-        K = min(16, max(p - 1, 1))
-        slab = 256
-        u_l, v_l, w_l = [], [], []
-        for a in range(0, p, slab):
-            b = min(a + slab, p)
-            S = np.clip(Xo[a:b] @ Xo.T, -1.0, 1.0)
-            A = np.abs(S)
-            for r_i in range(b - a):
-                A[r_i, a + r_i] = -1.0
-            if p - 1 > K:
-                top_idx = np.argpartition(-A, K, axis=1)[:, :K]
-            else:
-                top_idx = np.tile(np.arange(p, dtype=np.int32), (b - a, 1))
-            rows_r = np.arange(b - a)[:, None]
-            vals_w = S[rows_r, top_idx]
-            u_l.append(np.repeat(np.arange(a, b, dtype=np.int32), top_idx.shape[1]))
-            v_l.append(top_idx.ravel().astype(np.int32))
-            w_l.append(vals_w.ravel())
-        u_arr = np.concatenate(u_l)
-        v_arr = np.concatenate(v_l)
-        w_arr = np.concatenate(w_l)
-        w_rk = np.abs(w_arr)
-        if own_o is not None and float(np.max(own_o)) > 0.0:
-            ou, ov = own_o[u_arr], own_o[v_arr]
-            w_rk = w_rk * np.sqrt((1.0 + np.minimum(ou, ov)) / (1.0 + np.maximum(ou, ov)))
-        ord_e = np.argsort(-w_rk, kind="mergesort")
-        dsu = list(range(p))
-
-        def _fnd(x: int) -> int:
-            while dsu[x] != x:
-                dsu[x] = dsu[dsu[x]]
-                x = dsu[x]
-            return x
-
-        adj = [[] for _ in range(p)]
-        ne = 0
-        for idx_e in ord_e:
-            if ne == p - 1:
+        Xo = np.ascontiguousarray(self.X[order] * sign[:, None], dtype=np.float64)
+        has_own_py = own_o is not None and float(np.max(own_o)) > 0.0
+        in_t = np.zeros(p, dtype=bool)
+        best_w = np.full(p, -1.0, dtype=np.float64)
+        best_p = np.full(p, -1, dtype=np.int32)
+        cur = int(root)
+        for step in range(p):
+            in_t[cur] = True
+            visit[step] = cur
+            if step > 0 and best_w[cur] > 1e-12:
+                parent[cur] = best_p[cur]
+                link[cur] = float(np.clip(float(Xo[cur] @ Xo[best_p[cur]]), -1.0, 1.0))
+            if step + 1 == p:
                 break
-            uu, vv = int(u_arr[idx_e]), int(v_arr[idx_e])
-            if uu == vv:
-                continue
-            ru, rv = _fnd(uu), _fnd(vv)
-            if ru != rv:
-                dsu[rv] = ru
-                ww = float(w_arr[idx_e])
-                adj[uu].append((vv, ww))
-                adj[vv].append((uu, ww))
-                ne += 1
-        seen = bytearray(p)
-        head = tail = 0
-
-        def _bfs(st: int) -> None:
-            nonlocal head, tail
-            seen[st] = 1
-            visit[tail] = st
-            tail += 1
-            while head < tail:
-                cur = int(visit[head])
-                head += 1
-                for nb, ww in adj[cur]:
-                    if not seen[nb]:
-                        seen[nb] = 1
-                        parent[nb] = cur
-                        link[nb] = ww
-                        visit[tail] = nb
-                        tail += 1
-
-        _bfs(int(root))
-        for i in range(p):
-            if not seen[i]:
-                _bfs(i)
+            row_a = np.abs(np.clip(Xo @ Xo[cur], -1.0, 1.0))
+            if has_own_py:
+                oc = float(own_o[cur])
+                row_a = row_a * np.sqrt((1.0 + np.minimum(own_o, oc)) / (1.0 + np.maximum(own_o, oc)))
+            upd = (~in_t) & (row_a > best_w)
+            best_w[upd] = row_a[upd]
+            best_p[upd] = cur
+            cur = int(np.argmax(np.where(in_t, -2.0, best_w)))
         return parent, visit, link
-
 
 class Signals:
     """Location posterior of every sampled signal in every sweep and the credible sets they imply."""
@@ -705,7 +551,7 @@ class Signals:
             ref_c = min(top_c, key=lambda c: int(self.order[c]))
             sym_m = [c for c in c_set if self.sym_group[c] == self.sym_group[ref_c]]
         lead_orig = int(min(self.order[c] for c in sym_m))
-        purity = 1.0 if len(o) == 1 else max(float(np.abs(R.block(o)).min()) for R in self.refs)
+        purity = 1.0 if len(o) == 1 else max(float(R.min_abs_block(o)) for R in self.refs)
         return {
             "indices": sorted(int(x) for x in o),
             "lead": lead_orig,
@@ -2604,7 +2450,7 @@ def finemap_engine(
             z_o = _f(Z[d][order] * sign)
             own_o = _f(own[d][order])
             root_d = int(np.argmax(np.where(~miss_o, score_o / (1.0 + own_o), -1.0)))
-            pa, vis, lnk = r.tree(h1, order, seen_s, root_d, own_o=own_o)
+            pa, vis, lnk = r.tree(h1, order, seen_s, root_d, own_o=own_o, n_threads=n_threads)
             trees_out.append((pa, lnk, order, back, sign))
             kind = np.where(miss_o, np.where(blind_o, 2, 3), np.where(blind_o, 1, 0)).astype(np.int8)
             r2b = float((score_o[~S[d][1][order]] - 1.0).sum() / max(m_obs * (m_obs - 1), 1))

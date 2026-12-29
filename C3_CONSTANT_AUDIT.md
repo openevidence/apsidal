@@ -59,3 +59,9 @@ Retiring `_finemap.py`, `_multi.py`, `_meta_n.py`, `_pairs.py`, and `_coloc.py` 
   - `keep` (`200`: `100 / 400`): `ΔAUPRC = -0.00008 / -0.00068`, `ΔRec = +0.0000 / +0.0500` (`HARMLESS_FLAT`)
   - `min_purity` (`0.50`: `0.25 / 0.75`): `ΔAUPRC = 0.00000 / 0.00000`, `CS n_sets = 13 -> 13 -> 10`, `CS cov = 0.9231 -> 0.9231 -> 1.0000` (monotone user-facing purity threshold, `USER_SETTING`)
   - Note: `burn` and `keep` are flat on AUPRC (`<= 0.00068`) while shifting CS recall by 1 of 20 causals (`12 -> 13`); raising `min_purity` to `0.75` shifts recall `12 -> 10` of 20 as expected for a user-facing purity threshold. `max |ΔAUPRC| = 0.00098` -> **0 new open C3 cliffs**.
+
+
+## v0.18.0 Addendum (Noisy-OR V2G & Exact Column-Contraction MST)
+- `_link.py:291` (`0.5` log-length balance factor in `1 + 0.5 * log1p(L_g / d0)`): **OPEN_SENSITIVE / CLIFF** (smooth biological promoter-vs-gene-body balance prior; `0.5x = 0.25` preserves long-gene intronic/3'UTR recall `100/100` but drops short-promoter-inside-mega-gene specificity `100/100 -> 0/100`, `1.0x = 0.50` achieves `79/100` long intronic, `100/100` 3'UTR, `100/100` short-vs-mega, and `100/100` short-upstream-in-mega, while `2.0x = 1.00` over-penalizes long gene bodies to `0/100`; `0` null FPs across all three settings). Tracked openly alongside `d0 = 10_000.0` and `decay = 0.75`.
+- `apsidal_core.cpp` `panel_forest` (`block = 64`, `width = 16`, `columns = 6`, `0x1p40`): `INFRA/TILE` & `DERIVED` exact quantization constants matching `Forest::rank` (`2^40`); zero behavioral change (`0.0` exact MST gap across all block sizes).
+- `_insample.py:1510` (`noise_est > 2.0` for `diagnostics['reference_ld_suspected']`): diagnostic-only boolean flag (zero effect on inference).

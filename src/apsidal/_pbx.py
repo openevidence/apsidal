@@ -89,6 +89,8 @@ def _decompress(data: bytes, codec: int, raw_size: int) -> bytes:
         elif codec == CODEC_DEFLATE:
             dobj = zlib.decompressobj(-15)
             out = dobj.decompress(data, raw_size + 1)
+            if len(out) > raw_size:
+                raise PbxError(f"Unpacked deflate block exceeds directory size {raw_size}")
             if not dobj.eof:
                 out += dobj.flush()
             if not dobj.eof or dobj.unused_data:
@@ -129,6 +131,8 @@ def _validate_shard_table(t: Any, n_axis: int, other_axis: int, label: str) -> t
     for req in ("start", "offset", "size", "raw", "values", "crc", "index_width", "codec"):
         if req not in t:
             raise PbxError(f"Shard table {label!r} missing required key {req!r}")
+    if not isinstance(t["start"], list):
+        raise PbxError(f"Shard table {label!r} 'start' must be a list")
     starts = [int(x) for x in t["start"]]
     n_sh = len(starts) - 1
     if n_sh < 1:
@@ -449,21 +453,35 @@ class PbxReader:
                 raise IndexError(f"Gene index {idx} out of range [0, {self.n_genes})")
             return idx, gnames[idx], gids[idx]
         g_str = str(gene)
-        try:
-            idx = gnames.index(g_str)
+        name_hits = [i for i, nm in enumerate(gnames) if nm == g_str]
+        if len(name_hits) == 1:
+            idx = name_hits[0]
             return idx, gnames[idx], gids[idx]
-        except ValueError:
-            pass
-        try:
-            idx = gids.index(g_str)
+        if len(name_hits) > 1:
+            raise PbxError(
+                f"Ambiguous gene symbol {gene!r}: matched {len(name_hits)} genes "
+                f"(indices {name_hits[:5]}); disambiguate using a unique gene/id"
+            )
+        id_hits = [i for i, gid in enumerate(gids) if gid == g_str]
+        if len(id_hits) == 1:
+            idx = id_hits[0]
             return idx, gnames[idx], gids[idx]
-        except ValueError:
-            pass
+        if len(id_hits) > 1:
+            raise PbxError(
+                f"Ambiguous gene ID {gene!r}: matched {len(id_hits)} genes "
+                f"(indices {id_hits[:5]}) in PBX gene/id"
+            )
         # Version-stripped Ensembl ID match (e.g. ENSG00000123456 vs ENSG00000123456.4)
         g_base = g_str.split(".", 1)[0]
-        for idx, gid in enumerate(gids):
-            if gid.split(".", 1)[0] == g_base:
-                return idx, gnames[idx], gids[idx]
+        base_hits = [i for i, gid in enumerate(gids) if gid.split(".", 1)[0] == g_base]
+        if len(base_hits) == 1:
+            idx = base_hits[0]
+            return idx, gnames[idx], gids[idx]
+        if len(base_hits) > 1:
+            raise PbxError(
+                f"Ambiguous version-stripped gene ID {gene!r}: matched {len(base_hits)} genes "
+                f"(indices {base_hits[:5]}) in PBX gene/id"
+            )
         raise KeyError(f"Gene {gene!r} not found in PBX gene/name or gene/id ({self.n_genes} genes)")
 
     def resolve_cell_mask(self, cell_mask: Any) -> np.ndarray:
@@ -572,7 +590,8 @@ class PbxReader:
         t_cells = c.get("cells")
         can_use_cells = (
             not force_gene_fallback
-            and t_cells is not None
+            and isinstance(t_cells, dict)
+            and "codec" in t_cells
             and (int(t_cells["codec"]) != CODEC_ZSTD or _has_zstd())
         )
         if can_use_cells:
@@ -717,6 +736,63 @@ def pbx_summary(source: str | os.PathLike[str] | PbxReader) -> dict[str, Any]:
             reader.close()
 
 
+
+_RECOGNIZED_DONOR_COLS = ("donor", "donor_id", "sample", "individual")
+
+
+def validate_pbx_genotype_alignment(
+    path: str | os.PathLike[str],
+    *,
+    donor_col: str | None,
+    sample_ids: Any = None,
+    cell_type_col: str | None = None,
+    cell_type: str | None = None,
+    cell_mask: Any = None,
+) -> None:
+    """Guard against silent donor-row scrambling and cell-level genotype pseudoreplication."""
+    if donor_col is not None:
+        if sample_ids is None:
+            raise ValueError(
+                f"sample_ids is required when passing a .pbx file with donor_col={donor_col!r} "
+                "so pseudobulk rows align deterministically to the genotype matrix X (never relying on sorted donor order)."
+            )
+        return
+    own_r = not isinstance(path, PbxReader)
+    reader = PbxReader(path) if own_r else path
+    try:
+        avail = {c.lower(): c for c in reader.cell_columns}
+        hit = next((avail[k] for k in _RECOGNIZED_DONOR_COLS if k in avail), None)
+        if hit is None:
+            return
+        keep = np.ones(reader.n_cells, dtype=bool)
+        if cell_mask is not None:
+            keep &= reader.resolve_cell_mask(cell_mask)
+        if cell_type is not None:
+            ct_col = cell_type_col
+            if ct_col is None:
+                for cand in ("cell_type", "celltype", "cluster", "leiden", "annotation", "type"):
+                    if cand in avail:
+                        ct_col = avail[cand]
+                        break
+            if ct_col is not None:
+                ct_vals = np.asarray([str(x) for x in reader.cell_column(ct_col)], dtype=object)
+                allowed = {str(cell_type)} if isinstance(cell_type, str) else {str(x) for x in cell_type}
+                keep &= np.isin(ct_vals, list(allowed))
+        idx_k = np.flatnonzero(keep)
+        if idx_k.size <= 1:
+            return
+        vals = [str(x) for x in reader.cell_column(hit)[idx_k]]
+        n_uniq = len(set(vals))
+        if idx_k.size > n_uniq:
+            raise ValueError(
+                f".pbx file contains donor column {hit!r} with repeated cells per donor "
+                f"({idx_k.size} cells across {n_uniq} unique donors). Pass donor_col={hit!r} and sample_ids=... "
+                "to pseudobulk and align to X instead of pseudoreplicating donor genotypes across cells."
+            )
+    finally:
+        if own_r:
+            reader.close()
+
 def read_pbx_expression(
     source: str | os.PathLike[str] | PbxReader,
     *,
@@ -781,7 +857,8 @@ def read_pbx_expression(
                 sample_ids = sorted(set(d_raw.tolist()))
             group_members: list[np.ndarray] = [np.flatnonzero(d_raw == d) for d in sample_ids]
         else:
-            bcs = [reader.barcodes()[i] for i in idx_keep.tolist()]
+            all_bcs = reader.barcodes()
+            bcs = [all_bcs[i] for i in idx_keep.tolist()]
             if donors is not None:
                 bc_map = {b: i for i, b in enumerate(bcs)}
                 sample_ids = [str(x) for x in donors]
@@ -876,7 +953,8 @@ def read_pbx_expression(
                 else:
                     # Categorical column -> deterministic sorted categories, drop-first (full column rank), sample-level proportions!
                     s_col = np.asarray([str(x) for x in raw_col], dtype=object)[idx_keep]
-                    cats = sorted(set(s_col.tolist()))
+                    used_cells = np.concatenate(group_members) if group_members else np.empty(0, dtype=np.int64)
+                    cats = sorted(set(s_col[used_cells].tolist())) if used_cells.size else []
                     for cat in cats[1:]:
                         v_out = np.empty(n_samp, dtype=np.float64)
                         for i, grp in enumerate(group_members):

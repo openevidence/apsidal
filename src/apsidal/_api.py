@@ -22,7 +22,7 @@ from ._spectral import (
     validate_optional_n,
     validate_runtime_args,
 )
-from ._pbx import PbxReader, is_pbx_source, read_pbx_expression
+from ._pbx import PbxReader, is_pbx_source, read_pbx_expression, validate_pbx_genotype_alignment
 from ._types import ColocResult, FineMapResult
 
 
@@ -667,12 +667,24 @@ def pbx_to_eqtl_z(
     X_a = np.asarray(X, dtype=np.float64)
     if X_a.ndim != 2:
         raise ValueError("X must be a 2D (n_samples, p_variants) array")
+    if not np.all(np.isfinite(X_a)):
+        raise ValueError("X must contain only finite values")
+    if covariates is not None:
+        c_chk = np.asarray(covariates, dtype=np.float64)
+        if c_chk.ndim not in (1, 2) or c_chk.shape[0] != X_a.shape[0]:
+            raise ValueError(f"covariates must have {X_a.shape[0]} rows matching X, got shape {c_chk.shape}")
+        if not np.all(np.isfinite(c_chk)):
+            raise ValueError("covariates must contain only finite values")
     eff_ids = sample_ids if sample_ids is not None else donors
     s_ids = None
     if eff_ids is not None:
         s_ids = [str(s) for s in eff_ids]
         if len(s_ids) != X_a.shape[0]:
             raise ValueError(f"sample_ids length {len(s_ids)} != X rows {X_a.shape[0]}")
+    validate_pbx_genotype_alignment(
+        pbx_source, donor_col=donor_col, sample_ids=(sample_ids if sample_ids is not None else donors),
+        cell_type_col=cell_type_col, cell_type=cell_type, cell_mask=cell_mask,
+    )
     ex = read_pbx_expression(
         pbx_source, gene=gene, donor_col=donor_col, cell_type_col=cell_type_col,
         cell_type=cell_type, cell_mask=cell_mask, covariate_cols=covariate_cols,

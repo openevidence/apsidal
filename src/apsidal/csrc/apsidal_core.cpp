@@ -16,10 +16,16 @@
 //   of them. Evidence stays on the log scale.  exp and log are written out in IEEE arithmetic: they vectorise without fast-math,
 //   and every machine computes the same numbers.
 #include <cmath>
+#include <limits>
+#include <memory>
+#include <numeric>
+#include <queue>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <optional>
 #include <vector>
 #include <map>
-#include <queue>
 #include <cstdint>
 #include <cstring>
 #include <algorithm>
@@ -2965,6 +2971,250 @@ struct Forest {
     }
   }
 };
+
+namespace panel_forest {
+using std::size_t;
+using std::vector;
+using Real=double;
+using Word=uint64_t;
+
+struct Edge {
+    Real value=0.;
+    int source=-1,target=-1;
+};
+static inline bool earlier(const Edge& a,const Edge& b) {
+    if(a.value!=b.value)return a.value>b.value;
+    if(a.source!=b.source)return a.source<b.source;
+    return a.target<b.target;
+}
+static inline Real dot(const Real* a,const Real* b,int rank) {
+    Real even=0.,odd=0.;
+    int k=0;
+    for(;k+1<rank;k+=2){
+        even+=a[k]*b[k];
+        odd+=a[k+1]*b[k+1];
+    }
+    if(k<rank)even+=a[k]*b[k];
+    return std::clamp(even+odd,-1.,1.);
+}
+static inline Real weight(Real value){return std::floor(std::abs(value)*0x1p40+.5);}
+static inline Real loss(Real x,Real y){return std::sqrt(std::min(x,y)/std::max(x,y));}
+struct Matrix {
+    int n,rank;
+    const Real* X;
+    const Real* size;
+    const Real* row(int i)const{return X+size_t(i)*rank;}
+    Real link(int i,int j)const{return dot(row(i),row(j),rank);}
+    Real score(int i,int j)const{
+        Real v=link(i,j);
+        return weight(size ? v*loss(size[i],size[j]):v);
+    }
+};
+struct Union {
+    vector<int> f;
+    explicit Union(int n):f(n){}
+    void empty(){std::fill(f.begin(),f.end(),-1);}
+    int root(int i){
+        while(f[i]>=0){
+            int j=f[i];
+            if(f[j]>=0)f[i]=f[j];
+            i=j;
+        }
+        return i;
+    }
+    bool join(int i,int j){
+        int a=root(i),b=root(j);
+        if(a==b)return false;
+        if(f[a]>f[b])std::swap(a,b);
+        f[a]+=f[b];f[b]=a;return true;
+    }
+};
+struct Certificate {
+    int n;
+    Union dsu;
+    vector<Edge> tree,next;
+    explicit Certificate(int p):n(p),dsu(p){tree.reserve(p);next.reserve(p);}
+    // Earlier edges on a cycle already suffice in any larger graph.
+    void merge(const vector<Edge>& chunk){
+        if(chunk.empty())return;
+        dsu.empty();next.clear();size_t i=0,j=0;
+        while((i<tree.size()||j<chunk.size())&&next.size()<size_t(n-1)){
+            const Edge e=(j>=chunk.size()||(i<tree.size()&&earlier(tree[i],chunk[j])))?tree[i++]:chunk[j++];
+            if(dsu.join(e.source,e.target))next.push_back(e);
+        }
+        next.swap(tree);
+    }
+};
+struct Later {bool operator()(const Edge& a,const Edge& b)const{return earlier(b,a);}};
+// The globally first crossing edge is in the unique ordered forest.
+static bool orient(const Matrix& R,const vector<Edge>& tree,int root,int* parent,int* order,Real* link){
+    std::priority_queue<Edge,vector<Edge>,Later> fringe;
+    vector<int> off(R.n+1,0),ptr;
+    for(auto e:tree){++off[e.source+1];++off[e.target+1];}
+    for(int i=0;i<R.n;++i)off[i+1]+=off[i];
+    vector<Edge> graph(2*tree.size());ptr=off;
+    for(auto e:tree){graph[ptr[e.source]++]=e;graph[ptr[e.target]++]=e;}
+    vector<unsigned char> used(R.n,0);
+    int i=root,next=0,prev=-1;
+    for(int j=0;j<R.n;++j){
+        if(i<0){while(next<R.n&&used[next])++next;i=next;}
+        if(i>=R.n||used[i])return false;
+        used[i]=1;order[j]=i;parent[i]=prev;link[i]=prev<0?0.:R.link(i,prev);
+        for(int k=off[i];k<off[i+1];++k){
+            auto e=graph[k];
+            if(!used[e.source]||!used[e.target])fringe.push(e);
+        }
+        i=-1;prev=-1;
+        if(!fringe.empty()){
+            auto e=fringe.top();fringe.pop();int a=e.source,b=e.target;
+            if(used[b])std::swap(a,b);
+            if(!used[a]||used[b]||e.value!=R.score(a,b))return false;
+            prev=a;i=b;
+        }
+    }
+    return fringe.empty();
+}
+struct Tiles {
+    const Matrix& R;
+    // Two partial sums per output preserve the scalar product order.
+    // This shape holds 24 512-bit accumulators plus operand registers.
+    static constexpr int width=16,columns=6;
+    struct alignas(64) Row {Real x[width];};
+    int pitch;
+    vector<Row> packed;
+    vector<Real> scores;
+    explicit Tiles(const Matrix& data,int block):R(data),pitch((block+width-1)/width*width),packed(size_t(pitch/width)*R.rank),scores(size_t(columns)*pitch){}
+    void start(int a,int b){
+        for(int i=0;i<b;i+=width){
+            Row* rows=packed.data()+size_t(i/width)*R.rank;
+            for(int j=0;j<width;++j){
+                const Real* row=(i+j<b)?R.row(a+i+j):nullptr;
+                for(int k=0;k<R.rank;++k)rows[k].x[j]=row?row[k]:0.;
+            }
+        }
+    }
+    // A column of the entire remaining matrix is a suffix vertex.
+    // No dot product exchanges partial sums across the factor dimension.
+    [[gnu::noinline]] static void tile(const Row* __restrict__ F,const Real* __restrict__ Y,int r,Real* __restrict__ out,int stride){
+        alignas(64) Real even[columns][width]={},odd[columns][width]={};
+        int k=0;
+        for(;k+1<r;k+=2){
+            #if defined(__GNUC__) && !defined(__clang__)
+            #pragma GCC unroll 6
+            #endif
+            for(int j=0;j<columns;++j){
+                const Real u=Y[size_t(j)*r+k],v=Y[size_t(j)*r+k+1];
+#ifdef _OPENMP
+                #pragma omp simd
+#endif
+                for(int i=0;i<width;++i){
+                    even[j][i]+=F[k].x[i]*u;
+                    odd[j][i]+=F[k+1].x[i]*v;
+                }
+            }
+        }
+        if(k<r){
+            for(int j=0;j<columns;++j){
+                const Real z=Y[size_t(j)*r+k];
+                for(int i=0;i<width;++i)even[j][i]+=F[k].x[i]*z;
+            }
+        }
+        for(int j=0;j<columns;++j){
+            Real* dst=out+size_t(j)*stride;
+            for(int i=0;i<width;++i)dst[i]=std::min(1.,std::abs(even[j][i]+odd[j][i]));
+        }
+    }
+    template<class Op> void suffix(int base,int b,Op write){
+        int j=base+b;
+        for(;R.n-j>=columns;j+=columns){
+            for(int i=0;i<b;i+=width){
+                tile(packed.data()+size_t(i/width)*R.rank,R.row(j),R.rank,scores.data()+i,pitch);
+            }
+            for(int c=0;c<columns;++c){
+                Real* w=scores.data()+size_t(c)*pitch;
+                if(R.size){
+                    Real y=R.size[j+c];
+                    for(int i=0;i<b;++i)w[i]=weight(w[i]*loss(R.size[base+i],y));
+                }else{
+                    for(int i=0;i<b;++i)w[i]=weight(w[i]);
+                }
+                write(j+c,w);
+            }
+        }
+        for(;j<R.n;++j){
+            for(int i=0;i<b;++i)scores[i]=R.score(base+i,j);
+            write(j,scores.data());
+        }
+    }
+};
+struct Work {
+    const Matrix& R;
+    Certificate certificate;
+    Tiles tiles;
+    vector<Real> tab;
+    vector<int> via;
+    vector<Edge> direct,chunk,best;
+    vector<unsigned char> used;
+    Word pairs=0,stars=0,cores=0,panels=0;
+    Work(const Matrix& data,int B):R(data),certificate(R.n),tiles(data,B),tab(size_t(B)*B),via(size_t(B)*B),direct(size_t(B)*B),best(B),used(B){chunk.reserve(R.n);}
+    // All suffix vertices are independent in this edge partition. Their
+    // unique heaviest incident edges form stars and may be contracted.
+    void star(int id,int a,int b,const Real* w){
+        Real v=0.;
+#if defined(_OPENMP) && !defined(__clang__)
+        #pragma omp simd reduction(max:v)
+#endif
+        for(int i=0;i<b;++i)if(w[i]>v)v=w[i];
+        if(v==0.)return;
+        int j=b;
+#if defined(_OPENMP) && !defined(__clang__)
+        #pragma omp simd reduction(min:j)
+#endif
+        for(int i=0;i<b;++i)if(v==w[i]&&i<j)j=i;
+        chunk.push_back({v,a+j,id});
+        Real* dst=tab.data()+size_t(j)*b;
+        int* arg=via.data()+size_t(j)*b;
+        // Suffix IDs arrive in increasing order, including on ties.
+#if defined(_OPENMP) && !defined(__clang__)
+        #pragma omp simd
+#endif
+        for(int i=0;i<b;++i)if(w[i]>dst[i]){dst[i]=w[i];arg[i]=id;}
+    }
+    Edge parallel(int a,int b,int i,int j)const{
+        const size_t k=size_t(i)*b+j;
+        return {tab[k],a+j,via[k]};
+    }
+    void contract(int a,int b){
+        for(int i=0;i<b;++i)for(int j=i+1;j<b;++j){
+            Edge u=parallel(a,b,i,j),v=parallel(a,b,j,i);
+            Edge e{R.score(a+i,a+j),a+i,a+j};
+            if(earlier(u,e))e=u;
+            if(earlier(v,e))e=v;
+            direct[size_t(i)*b+j]=direct[size_t(j)*b+i]=e;
+        }
+        std::fill_n(used.begin(),b,0);
+        std::fill_n(best.begin(),b,Edge{});
+        for(int step=0;step<b;++step){
+            int i=-1;
+            for(int j=0;j<b;++j)if(!used[j]&&(i<0||earlier(best[j],best[i])))i=j;
+            if(best[i].value>0.)chunk.push_back(best[i]);
+            used[i]=1;
+            const Edge* row=direct.data()+size_t(i)*b;
+            for(int j=0;j<b;++j)if(!used[j]&&earlier(row[j],best[j]))best[j]=row[j];
+        }
+    }
+    void consume(int a,int b){
+        chunk.clear();std::fill_n(tab.begin(),size_t(b)*b,0.);
+        tiles.start(a,b);
+        tiles.suffix(a,b,[&](int c,const Real* w){star(c,a,b,w);});
+        const size_t s=chunk.size();stars+=s;
+        contract(a,b);cores+=chunk.size()-s;++panels;
+        pairs+=Word(b)*(R.n-a-b)+Word(b)*(b-1)/2;
+        std::sort(chunk.begin(),chunk.end(),earlier);certificate.merge(chunk);
+    }
+};
+}
+
 extern "C" {
 void* causal_block_open(int p, const D* R, const int64_t* ptr, const int* idx, const D* val, const D* X, const D* Y, int n,
                         const int* od, const int* back, const D* sg, int one) {
@@ -3327,83 +3577,6 @@ int32_t apsidal_has_openmp() {
 #endif
 }
 
-// Top-K largest-|S[r, c]| off-diagonal entries per row of a (B x p) slab S = X[a:a+B] @ X^T (exact MST candidate extraction).
-// Tie-breaks deterministically by smaller column index when |S| matches exactly.
-void causal_block_topk_slab(int B, int p, int row_off, int K, const double* S, int* out_v, double* out_w) {
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static)
-#endif
-  for (int r = 0; r < B; r++) {
-    const int u = row_off + r;
-    const double* row = S + (size_t)r * (size_t)p;
-    int* kv = out_v + (size_t)r * (size_t)K;
-    double* kw = out_w + (size_t)r * (size_t)K;
-    int cnt = 0;
-    double min_w = -1.0;
-    int min_pos = 0;
-    for (int c = 0; c < p; c++) {
-      if (c == u) continue;
-      const double w = std::abs(row[c]);
-      if (cnt < K) {
-        kv[cnt] = c;
-        kw[cnt] = w;
-        cnt++;
-        if (cnt == K) {
-          min_pos = 0;
-          min_w = kw[0];
-          for (int t = 1; t < K; t++) {
-            if (kw[t] < min_w || (kw[t] == min_w && kv[t] > kv[min_pos])) {
-              min_w = kw[t];
-              min_pos = t;
-            }
-          }
-        }
-      } else if (w > min_w || (w == min_w && c < kv[min_pos])) {
-        kv[min_pos] = c;
-        kw[min_pos] = w;
-        min_pos = 0;
-        min_w = kw[0];
-        for (int t = 1; t < K; t++) {
-          if (kw[t] < min_w || (kw[t] == min_w && kv[t] > kv[min_pos])) {
-            min_w = kw[t];
-            min_pos = t;
-          }
-        }
-      }
-    }
-    for (int t = cnt; t < K; t++) {
-      kv[t] = -1;
-      kw[t] = -1.0;
-    }
-  }
-}
-
-// Single-pass exact Boruvka outgoing-edge reducer over a (B x p) DGEMM slab for components still disconnected after top-K Kruskal.
-void causal_block_boruvka_slab(
-    int B, int p, const int* row_idx, const int* comp, const double* S, int* best_u, int* best_v, double* best_w) {
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static)
-#endif
-  for (int r = 0; r < B; r++) {
-    const int u = row_idx[r];
-    const int cu = comp[u];
-    const double* row = S + (size_t)r * (size_t)p;
-    double bw = -1.0;
-    int bv = -1;
-    for (int c = 0; c < p; c++) {
-      if (comp[c] == cu) continue;
-      const double w = std::abs(row[c]);
-      if (w > bw || (w == bw && (bv < 0 || c < bv))) {
-        bw = w;
-        bv = c;
-      }
-    }
-    best_u[r] = u;
-    best_v[r] = bv;
-    best_w[r] = bw;
-  }
-}
-
 // O(N) linear argmax per pre-sorted sweep group (exact replacement for np.lexsort((-x, sw))[first] in Signals.sets).
 int causal_block_closest(
     int N, int n_groups, const int* first, const double* near, const signed char* mask, int* out_idx) {
@@ -3426,4 +3599,51 @@ int causal_block_closest(
   return out_n;
 }
 
+
+int causal_block_tree_factored_exact(int n,int rank,const double* X,const double* own,int root,int block,int threads,int* parent,int* order,double* link,uint64_t* trace){
+    using namespace panel_forest;
+    if(n<=0||rank<=0||root<0||root>=n||block<1||threads<=0||!X||!parent||!order||!link||!trace)return 1;
+    try{
+        vector<Real> size;
+        if(own){
+            size.resize(n);
+            for(int i=0;i<n;++i){
+                if(!(own[i]>=0.)||!std::isfinite(own[i]))return 2;
+                size[i]=1.+own[i];
+            }
+        }
+        Matrix R{n,rank,X,own?size.data():nullptr};
+        int B=std::min(block,n),groups=1+(n-1)/B,T=std::min(threads,groups);
+        vector<Work> workers;workers.reserve(T);
+        for(int i=0;i<T;++i)workers.emplace_back(R,B);
+        int failure=0;
+#ifdef _OPENMP
+        #pragma omp parallel for num_threads(T) schedule(dynamic) reduction(max:failure)
+#endif
+        for(int j=0;j<groups;++j){
+            int a=j*B;
+            try{workers[
+#ifdef _OPENMP
+omp_get_thread_num()
+#else
+0
+#endif
+].consume(a,std::min(B,n-a));}
+            catch(...){failure=3;}
+        }
+        if(failure)return failure;
+        Certificate& total=workers[0].certificate;
+        std::fill_n(trace,8,0);
+        for(int j=0;j<T;++j){
+            Work& w=workers[j];
+            trace[0]+=w.panels;trace[1]+=w.pairs;trace[2]+=w.stars;trace[3]+=w.cores;
+            trace[4]+=w.certificate.tree.size();trace[5]+=w.panels>0;
+            if(j)total.merge(w.certificate.tree);
+        }
+        trace[6]=total.tree.size();trace[7]=Word(n)-trace[6];
+        if(trace[0]!=Word(groups)||trace[1]!=Word(n)*(n-1)/2)return 4;
+        if(!orient(R,total.tree,root,parent,order,link))return 5;
+        return 0;
+    }catch(...){return 6;}
+}
 }

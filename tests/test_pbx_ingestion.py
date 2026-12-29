@@ -473,11 +473,11 @@ def test_pbx_hostile_shape_overflow_and_unprefixed_legacy_blocks_stripped(tmp_pa
     mat = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
     p = write_pbx_v1(
         tmp_path / "strip_tools.pbx", mat, gene_names=["G0", "G1"],
-        meta={"modality": "rna", "pseudotime": [0.1, 0.2], "growth_rate": [1.0, 1.0], "tools": {"apsidal": "0.17.1", "rheon": "0.1.0"}},
+        meta={"modality": "rna", "pseudotime": [0.1, 0.2], "growth_rate": [1.0, 1.0], "tools": {"apsidal": "0.18.0", "rheon": "0.1.0"}},
     )
     info = pbx_summary(p)
     assert "pseudotime" not in info["meta"] and "growth_rate" not in info["meta"]
-    assert "rheon" not in info["meta"]["tools"] and info["meta"]["tools"]["apsidal"] == "0.17.1"
+    assert "rheon" not in info["meta"]["tools"] and info["meta"]["tools"]["apsidal"] == "0.18.0"
 
 
 def test_pbx_hostile_headers_shards_codecs_and_categories_raise_pbx_error(tmp_path):
@@ -601,4 +601,52 @@ def test_pbx_eqtl_rank_int_donor_isolation_scale_invariance_and_proteomics_edge_
     ex_neg = read_pbx_expression(p_prot, gene="P_NEG", donor_col="donor")
     assert np.allclose(ex_neg["y"], prot_mat[:, 1], atol=1e-6)
     with pytest.raises(ValueError, match="Fewer than 2 finite"):
-        apsidal.pbx_to_eqtl_z(rng.normal(size=(10, 4)), p_prot, gene="P_ALLNAN", donor_col="donor")
+        apsidal.pbx_to_eqtl_z(rng.normal(size=(10, 4)), p_prot, gene="P_ALLNAN", donor_col="donor", sample_ids=[f"R{i}" for i in range(10)])
+
+
+def test_pbx_qtl_and_coloc_require_sample_ids_with_donor_col_and_reject_cell_pseudoreplication(tmp_path):
+    """Require sample_ids when donor_col is set and reject repeated-donor single-cell .pbx without donor_col."""
+    rng = np.random.default_rng(18099)
+    n_donors, cells_per = 12, 4
+    n_cells = n_donors * cells_per
+    donors = [f"D{i}" for i in range(n_donors)]
+    cell_donors = [d for d in donors for _ in range(cells_per)]
+    cnt = rng.poisson(5.0, size=(n_cells, 4)).astype(np.float32)
+    pbx_sc = write_pbx_v1(tmp_path / "sc_multi.pbx", cnt, gene_names=["G0", "G1", "G2", "G3"], cell_columns={"donor": cell_donors})
+    X_d = rng.standard_normal((n_donors, 10))
+    X_c = np.repeat(X_d, cells_per, axis=0)
+
+    with pytest.raises(ValueError, match="sample_ids is required"):
+        apsidal.finemap_qtl(X_d, pbx_sc, gene="G0", donor_col="donor")
+    with pytest.raises(ValueError, match="sample_ids is required"):
+        apsidal.pbx_to_eqtl_z(X_d, pbx_sc, gene="G0", donor_col="donor")
+
+    with pytest.raises(ValueError, match="repeated cells per donor"):
+        apsidal.finemap_qtl(X_c, pbx_sc, gene="G0")
+    with pytest.raises(ValueError, match="repeated cells per donor"):
+        apsidal.pbx_to_eqtl_z(X_c, pbx_sc, gene="G0")
+
+    cnt_bulk = rng.poisson(10.0, size=(n_donors, 4)).astype(np.float32)
+    pbx_bulk = write_pbx_v1(tmp_path / "bulk_1per.pbx", cnt_bulk, gene_names=["G0", "G1", "G2", "G3"], cell_columns={"donor": donors})
+    z_b, _, _ = apsidal.pbx_to_eqtl_z(X_d, pbx_bulk, gene="G0")
+    assert z_b.shape == (10,) and np.all(np.isfinite(z_b))
+
+
+def test_pbx_duplicate_gene_symbol_or_id_raises_ambiguous_pbx_error(tmp_path):
+    pb = tmp_path / "dup_genes.pbx"
+    counts = np.array([[10.0, 20.0, 30.0, 40.0], [5.0, 15.0, 25.0, 35.0]], dtype=np.float32)
+    write_pbx_v1(
+        pb, counts,
+        gene_names=["G1", "G1", "G2", "G3"],
+        gene_ids=["ENSG001.1", "ENSG002.1", "ENSG002.1", "ENSG003.2"],
+        cell_columns={"donor": ["D0", "D1"]},
+    )
+    with pytest.raises(apsidal.PbxError, match="Ambiguous gene symbol"):
+        apsidal.read_pbx_expression(pb, gene="G1", donor_col="donor")
+    with pytest.raises(apsidal.PbxError, match="Ambiguous gene ID"):
+        apsidal.read_pbx_expression(pb, gene="ENSG002.1", donor_col="donor")
+    # Unique gene/id still resolves cleanly even when its symbol is duplicated!
+    res = apsidal.read_pbx_expression(pb, gene="ENSG001.1", donor_col="donor")
+    assert res["gene_name"] == "G1" and res["gene_id"] == "ENSG001.1"
+    res3 = apsidal.read_pbx_expression(pb, gene="ENSG003", donor_col="donor")
+    assert res3["gene_name"] == "G3"
