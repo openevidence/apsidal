@@ -22,7 +22,7 @@ Out-of-sample linkage disequilibrium (LD) panels, allele flips, uneven per-varia
 pip install apsidal
 ```
 
-To install from source using only the pure-Python fallback without compiling C++, set `APSIDAL_PURE_PYTHON=1`. Optional extras install CUDA support (`pip install "apsidal[cuda]"`), `.pbx` native bindings (`pip install "apsidal[pbx]"`), or development tools (`pip install "apsidal[dev]"`).
+To install from source using only the pure-Python fallback without compiling C++, set `APSIDAL_PURE_PYTHON=1`. Optional extras install CUDA support (`pip install "apsidal[cuda]"`) or development tools (`pip install "apsidal[dev]"`).
 
 ## Quick Start
 
