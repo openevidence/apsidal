@@ -11,13 +11,24 @@ from ._api import (
     pbx_to_eqtl_z,
 )
 from ._engine import Genotypes, Reference
+from ._cohorts import (
+    CohortMatrix,
+    CohortMixture,
+    CohortPanel,
+    Others,
+    Same,
+    coloc_cohorts,
+    fit_cohorts,
+    makeup,
+    measured_in,
+)
 from ._insample import Panel, finemap_insample, finemap_qtl, learn_insample_priors
 from ._link import link_genes
 from ._pbx import PbxError, PbxReader, pbx_summary, read_pbx_expression
 from ._spectral import FactoredLD, SpectralLD, check_beta_scale, clear_ld_cache, prepare_spectral_ld
 from ._types import ColocResult, FineMapResult
 
-__version__ = "0.18.0"
+__version__ = "0.19.0"
 
 __all__ = [
     "__version__",
@@ -28,6 +39,15 @@ __all__ = [
     "Genotypes",
     "Reference",
     "Panel",
+    "Same",
+    "Others",
+    "CohortPanel",
+    "CohortMatrix",
+    "CohortMixture",
+    "fit_cohorts",
+    "coloc_cohorts",
+    "makeup",
+    "measured_in",
     "finemap",
     "finemap_batch",
     "finemap_multi_ancestry",

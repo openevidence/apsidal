@@ -343,6 +343,7 @@ class _PyInsampleChain:
         gram: bool,
         beta: float,
         seed: int,
+        own: int | None = None,
     ) -> None:
         self.G = G.astype(np.float64)
         self.p = len(z)
@@ -355,6 +356,11 @@ class _PyInsampleChain:
         self.M = len(v)
         self.lpk = lpk.astype(np.float64)
         self.Kmax = len(lpk) - 1
+        self.KM = _MAX_SIGNALS
+        self.own = self.p if own is None else int(own)
+        self.err_mask = np.zeros(self.p, dtype=np.float64)
+        if self.own < self.p:
+            self.err_mask[self.own:] = 1.0
         self.beta = float(beta)
         self.rng = np.random.default_rng(int(seed))
         self.g: list[int] = []
@@ -392,6 +398,7 @@ class _PyInsampleChain:
         g0 = [self.g[a] for a in range(len(self.g)) if a != drop_idx]
         m0 = [self.m[a] for a in range(len(self.m)) if a != drop_idx]
         K0 = len(g0)
+        e0 = sum(1 for j in g0 if j < self.own)
         res = self.z.copy()
         hh = np.ones(self.p, dtype=np.float64)
         Q0 = 0.0
@@ -422,6 +429,12 @@ class _PyInsampleChain:
         x = (res[None, :] ** 2) / (hh[None, :] + iv * self.inv_info[None, :]) * left
         y = np.minimum(x, 0.999999)
         W = self.lw - hb * np.log1p(self.v[:, None] * hh[None, :] / self.inv_info[None, :]) - hN * np.log1p(-y)
+        if self.own < self.p:
+            if e0 < self.Kmax:
+                x_own = float(self.lpk[e0 + 1] - self.lpk[e0]) + math.log(e0 + 1.0)
+                W = W - x_own * self.err_mask[None, :]
+            else:
+                W[:, : self.own] = -1e300
         if K0 > 0:
             W[:, g0] = -1e300
         top = float(np.max(W))
@@ -430,7 +443,8 @@ class _PyInsampleChain:
         E = np.where(W <= -1e200, 0.0, np.exp(np.maximum(W - top, -700.0)))
         T = np.sum(E, axis=0)
         total = float(math.fsum(T.tolist()))
-        return g0, m0, l0, res, hh, Q0, W, E, T, top, total
+        bad = float(math.fsum((self.err_mask * T).tolist())) if self.own < self.p else 0.0
+        return g0, m0, e0, l0, res, hh, Q0, W, E, T, top, total, bad
 
     def gain(self, res: np.ndarray, hh: np.ndarray, Q0: float, j: int, q: int) -> float:
         hj = max(float(hh[j]), 0.0)
@@ -446,18 +460,26 @@ class _PyInsampleChain:
         q = min(max(int(np.searchsorted(np.cumsum(wj), u2, side="right")), 0), self.M - 1)
         return j, q
 
-    def step(self) -> tuple[int, float]:
+    def step(self) -> tuple[int, float, float] | None:
         K = len(self.g)
         drop_k = int(self.rng.random() * K) if (K > 0 and self.rng.random() < 0.5) else -1
         st = self.look(drop_k)
         if st is None:
-            return 0, 0.0
-        g0, m0, l0, res, hh, Q0, W, E, T, top, total = st
+            return None
+        g0, m0, e0, l0, res, hh, Q0, W, E, T, top, total, bad = st
         K0 = len(g0)
         add = 0.0
-        if K0 < self.Kmax and total > 0.0:
-            a = float(self.lpk[K0 + 1] - self.lpk[K0]) + top + math.log(max(total, 1e-300)) - (0.0 if K0 else math.log(2.0))
+        can_add = (K0 < self.Kmax) if self.own == self.p else (K0 < self.KM - 1)
+        if can_add and total > 0.0:
+            if self.own == self.p:
+                delta = float(self.lpk[K0 + 1] - self.lpk[K0])
+            elif e0 < self.Kmax:
+                delta = float(self.lpk[e0 + 1] - self.lpk[e0]) + math.log(e0 + 1.0) - math.log(K0 + 1.0)
+            else:
+                delta = -math.log(K0 + 1.0)
+            a = delta + top + math.log(max(total, 1e-300)) - (0.0 if K0 else math.log(2.0))
             add = 1.0 / (1.0 + math.exp(-max(-500.0, min(500.0, a))))
+        eff_share = 1.0 if self.own == self.p else (max(0.0, 1.0 - bad / total) if (e0 < self.Kmax and total > 0.0) else 0.0)
         if self.rng.random() < add:
             j, q = self.draw(E, T, total)
             if drop_k < 0:
@@ -488,7 +510,7 @@ class _PyInsampleChain:
             else:
                 self.g, self.m = g0, m0
             self.ll = l0
-        return K0, add
+        return e0, add, eff_share
 
 
 class _PyRows:
@@ -573,6 +595,9 @@ def _cover_python(
     w_full = np.zeros(chain.p, dtype=np.float64)
     for idx, val in zip(A.ix, A.val):
         w_full[idx] += val
+    own_p = int(getattr(chain, 'own', chain.p))
+    if own_p < chain.p:
+        w_full[own_p:] = 0.0
     on = np.flatnonzero(w_full > 0.0).astype(np.int32)
     p = len(on)
     if p == 0:
@@ -786,12 +811,15 @@ def _sample_python(
     tol: float,
     heat: tuple[float, ...],
     seed: int,
+    own: int | None = None,
+    sets_link: float = 0.0,
 ) -> dict[str, Any]:
     """Exact pure-Python FP64 adaptive MCMC twin (literal 0 C++ calls; exact port of C++ Rows/Error/cover)."""
     p = len(z)
     Kmax = len(num) - 1
     M = len(v)
-    chains = [_PyInsampleChain(G, z, info, N, lw, v, num, gram, b, seed * 1000003 + ci) for ci, b in enumerate(heat)]
+    own_i = p if own is None else int(own)
+    chains = [_PyInsampleChain(G, z, info, N, lw, v, num, gram, b, seed * 1000003 + ci, own=own_i) for ci, b in enumerate(heat)]
     sw_rng = np.random.default_rng(int(seed) * 7919 + 17)
     swaps = np.zeros(max(len(heat) - 1, 1), dtype=np.float64)
 
@@ -801,7 +829,7 @@ def _sample_python(
                 st = ch.look(k)
                 if st is None:
                     continue
-                g0, m0, l0, res, hh, Q0, W, E, T, top, total = st
+                g0, m0, e0, l0, res, hh, Q0, W, E, T, top, total, _bad = st
                 j, q_s = ch.draw(E, T, total)
                 g_new = list(ch.g); m_new = list(ch.m)
                 g_new[k] = j; m_new[k] = q_s
@@ -833,7 +861,7 @@ def _sample_python(
                 st = ch.look(k)
                 if st is None:
                     continue
-                g0, m0, l0, res, hh, Q0, W, E, T, top, total = st
+                g0, m0, e0, l0, res, hh, Q0, W, E, T, top, total, _bad = st
                 if ci == 0 and total > 0.0:
                     inv_t = 1.0 / total
                     t_norm = T * inv_t
@@ -841,16 +869,27 @@ def _sample_python(
                     pq += E * inv_t
                     eff += np.sum(E * res[None, :] / (hh[None, :] + iv * ch.inv_info[None, :]), axis=0) * inv_t
                     if rec:
-                        rows.add(kept, T, total)
+                        T_rec = T.copy() if own_i < p else T
+                        if own_i < p:
+                            T_rec[own_i:] = 0.0
+                        rows.add(kept, T_rec, total)
                 j, q_s = ch.draw(E, T, total)
                 g_new = list(ch.g); m_new = list(ch.m)
                 g_new[k] = j; m_new[k] = q_s
                 ch.g, ch.m, ch.ll = g_new, m_new, l0 + ch.gain(res, hh, Q0, j, q_s)
             for _ in range(2):
-                K0, add = ch.step()
+                out_s = ch.step()
                 if ci == 0:
-                    Kh[K0] += 0.5 * (1.0 - add)
-                    Kh[K0 + 1] += 0.5 * add
+                    if out_s is not None:
+                        e0_s, add_s, b_sh = out_s
+                        inc_s = add_s * b_sh
+                        Kh[e0_s] += 0.5 * (1.0 - inc_s)
+                        if e0_s < Kmax:
+                            Kh[e0_s + 1] += 0.5 * inc_s
+                    else:
+                        e_cur = sum(1 for g_i in ch.g if g_i < own_i)
+                        if e_cur <= Kmax:
+                            Kh[e_cur] += 0.5
             if rec:
                 kept += 1
                 if kept == 1000:
@@ -875,7 +914,7 @@ def _sample_python(
     pq /= float(max(sweeps, 1))
     eff /= float(max(sweeps, 1))
     Kh /= float(max(sweeps, 1))
-    sets_out = _cover_python(chains[0], rows, kept, coverage, coverage, leads, 0.0, True) if coverage > 0.0 else []
+    sets_out = _cover_python(chains[0], rows, kept, coverage, coverage, leads, sets_link, True) if coverage > 0.0 else []
     signals_out = _cover_python(chains[0], rows, kept, coverage, least, leads, link, False) if coverage > 0.0 else []
     return {
         "pq": pq, "eff": eff, "K": Kh[: Kmax + 1], "swaps": swaps,
@@ -905,15 +944,17 @@ def _sample_core(
     heat: tuple[float, ...] = _DEFAULT_HEAT,
     seed: int = 1,
     backend: str = "auto",
+    own: int | None = None,
+    sets_link: float = 0.0,
 ) -> dict[str, Any]:
     """Canonicalized AOT C++20 / Pure-Python MCMC core (0.0 perm, sign, scale invariance)."""
     G_in = np.asarray(G, dtype=np.float64)
     p, n_cols = G_in.shape
     z_in = np.asarray(z, dtype=np.float64)
     lw_in = np.asarray(lw, dtype=np.float64)
-    v_a = np.ascontiguousarray(v, dtype=np.float64)
-    b_a = np.ascontiguousarray(heat, dtype=np.float64)
-    num_a = np.ascontiguousarray(num, dtype=np.float64)
+    v_a = np.require(v, dtype=np.float64, requirements=("C", "A"))
+    b_a = np.require(heat, dtype=np.float64, requirements=("C", "A"))
+    num_a = np.require(num, dtype=np.float64, requirements=("C", "A"))
     info_in = np.ones(p, dtype=np.float64) if info is None else np.asarray(info, dtype=np.float64)
 
     if len(v_a) == 0 or len(v_a) > _MAX_SCALES:
@@ -924,21 +965,37 @@ def _sample_core(
     sgn = np.where(z_in < -1e-12, -1.0, 1.0)
     z_al = np.round(z_in * sgn, 11)
     info_al = np.round(info_in, 11)
-    m_lw = float(np.max(lw_in))
-    lw_norm = lw_in - (m_lw + math.log(max(math.fsum(sorted(np.exp(lw_in - m_lw).ravel().tolist())), 1e-300)))
-    lw_key = np.round(np.sum(np.exp(lw_norm), axis=0), 9)
-    ord_c = np.lexsort((-np.round(info_al, 9), -lw_key, -np.round(z_al, 9)))
+    own_i = p if own is None else int(own)
+    if own_i >= p:
+        m_lw = float(np.max(lw_in))
+        lw_norm = lw_in - (m_lw + math.log(max(math.fsum(sorted(np.exp(lw_in - m_lw).ravel().tolist())), 1e-300)))
+        lw_key = np.round(np.sum(np.exp(lw_norm), axis=0), 9)
+        ord_c = np.lexsort((-np.round(info_al, 9), -lw_key, -np.round(z_al, 9)))
+    else:
+        lw_norm = lw_in.copy()
+        eff_lw = lw_norm[:, :own_i]
+        m_lw = float(np.max(eff_lw)) if eff_lw.size else -1e300
+        if m_lw > -1e200:
+            ex_e = np.where(eff_lw <= -1e200, 0.0, np.exp(np.maximum(eff_lw - m_lw, -700.0)))
+            lse_e = m_lw + math.log(max(math.fsum(sorted(ex_e.ravel().tolist())), 1e-300))
+            lw_norm[:, :own_i] = np.where(eff_lw <= -1e200, -1e300, eff_lw - lse_e)
+        lw_key = np.round(np.sum(np.where(lw_norm <= -1e200, 0.0, np.exp(np.maximum(lw_norm, -700.0))), axis=0), 9)
+        ord_real = np.lexsort((-np.round(info_al[:own_i], 9), -lw_key[:own_i], -np.round(z_al[:own_i], 9)))
+        ord_err = own_i + np.lexsort((-np.round(info_al[own_i:], 9), -lw_key[own_i:], -np.round(z_al[own_i:], 9)))
+        ord_c = np.concatenate([ord_real, ord_err])
     inv_c = np.empty(p, dtype=np.int64)
     inv_c[ord_c] = np.arange(p)
 
     if gram:
         G_al = (G_in * sgn[:, None]) * sgn[None, :]
-        G_c = np.ascontiguousarray(np.round(G_al[np.ix_(ord_c, ord_c)], 11), dtype=np.float32)
+        G_c = np.require(np.round(G_al[np.ix_(ord_c, ord_c)], 11), dtype=np.float32, requirements=("C", "A"))
     else:
-        G_c = np.ascontiguousarray(G_in[ord_c] * sgn[ord_c, None], dtype=np.float32)
-    z_c = np.ascontiguousarray(z_al[ord_c], dtype=np.float64)
-    info_c = np.ascontiguousarray(info_al[ord_c], dtype=np.float64)
-    lw_c = np.ascontiguousarray(np.round(lw_norm[:, ord_c], 11), dtype=np.float64)
+        G_c = np.require(G_in[ord_c] * sgn[ord_c, None], dtype=np.float32, requirements=("C", "A"))
+    z_c = np.require(z_al[ord_c], dtype=np.float64, requirements=("C", "A"))
+    info_c = np.require((info_al if own_i >= p else info_in)[ord_c], dtype=np.float64, requirements=("C", "A"))
+    _lw_ord = lw_norm[:, ord_c]
+    _lw_fin = np.where(_lw_ord <= -1e200, 0.0, _lw_ord)
+    lw_c = np.require(np.where(_lw_ord <= -1e200, -1e300, np.round(_lw_fin, 11)), dtype=np.float64, requirements=("C", "A"))
 
     use_native = (str(backend).lower() != "numpy") and (os.environ.get("APSIDAL_DISABLE_NATIVE", "") != "1")
     lib = get_library() if use_native else None
@@ -976,6 +1033,8 @@ def _sample_core(
                 float(least),
                 float(link),
                 int(leads),
+                int(own_i),
+                float(sets_link),
                 _ptr(pq_c, _D),
                 _ptr(eff_c, _D),
                 _ptr(Kh_all, _D),
@@ -1010,6 +1069,7 @@ def _sample_core(
             G_c, z_c, N, lw_c, v_a, num_a, gram, info_c,
             coverage=coverage, link=link, least=least, leads=leads,
             burn=burn, keep=keep, most=most, tol=tol, heat=heat, seed=seed,
+            own=own_i, sets_link=sets_link,
         )
         pq_c, eff_c, Kh_c, sw_c = res_py["pq"], res_py["eff"], res_py["K"], res_py["swaps"]
         swp, err, S_sets, S_sigs, D_c = res_py["sweeps"], res_py["error"], res_py["sets"], res_py["signals"], res_py["draws"]
@@ -1810,3 +1870,125 @@ def learn_insample_priors(
             most, features, smooth=smooth, tie=tie,
         )
     return best_tbl
+
+
+class _CohortDirections:
+    """Pivoted Cholesky orthonormal noise-direction decomposition of a correlation/covariance matrix."""
+
+    def __init__(self, R: np.ndarray, tol: float = 1e-10) -> None:
+        from scipy.linalg import solve_triangular
+        from scipy.linalg.lapack import dpstrf, dtrtri
+
+        R_a = np.asarray(R, dtype=np.float64)
+        C, order, rank, info = dpstrf(R_a, lower=1, tol=tol)
+        if info < 0:
+            raise ValueError(f"dpstrf failed with info={info}")
+        C = np.tril(C)
+        self.C = C
+        self.order = order - 1
+        self.N = int(rank)
+        self._tri = solve_triangular
+        self._dtrtri = dtrtri
+        if self.N > 0:
+            T = np.tril(dtrtri(self.C[: self.N, : self.N], lower=1)[0])
+            self._T2 = T * T
+            self.alone = np.maximum(self._T2.sum(axis=0), 1e-12)
+            self.diag = np.maximum(np.diag(R_a)[self.order[: self.N]], 1e-12)
+            self.r2 = np.clip(1.0 - 1.0 / np.maximum(self.diag * self.alone, 1.0), 0.0, 1.0)
+        else:
+            self._T2 = np.zeros((0, 0), dtype=np.float64)
+            self.alone = np.zeros(0, dtype=np.float64)
+            self.diag = np.zeros(0, dtype=np.float64)
+            self.r2 = np.zeros(0, dtype=np.float64)
+
+    def __call__(self, x: np.ndarray) -> np.ndarray:
+        return self._tri(self.C[: self.N, : self.N], np.asarray(x, dtype=np.float64)[self.order[: self.N]], lower=True)
+
+    def back(self, u: np.ndarray) -> np.ndarray:
+        return self._tri(self.C[: self.N, : self.N], np.asarray(u, dtype=np.float64), lower=True, trans="T")
+
+    def squares(self) -> np.ndarray:
+        return self._T2
+
+
+def _flat_cohort_tables(n_classes: int = 1, n_sizes: int = 6, Kmax: int = 15) -> dict[str, Any]:
+    """Zero-leakage analytic flat prior tables for multi-cohort inference."""
+    return {
+        "number": [1.0] * (int(Kmax) + 1),
+        "rate": np.zeros((int(n_classes), int(n_sizes)), dtype=np.float64).tolist(),
+    }
+
+
+def _fit_cohorts_core(
+    G: np.ndarray,
+    z: np.ndarray,
+    N: float,
+    sizes: np.ndarray,
+    gram: bool,
+    classes: np.ndarray,
+    tables: dict[str, Any],
+    *,
+    info: np.ndarray | None = None,
+    active: np.ndarray | None = None,
+    own: int | None = None,
+    coverage: float = 0.95,
+    least: float = 0.5,
+    link: float = 0.5,
+    leads: int = 24,
+    burn: int = 100,
+    keep: int = 200,
+    most: int = 12800,
+    tol: float = 0.02,
+    seed: int = 1,
+    backend: str = "auto",
+) -> dict[str, Any]:
+    """Unified C++20 / Pure-Python bridge used by apsidal._cohorts.fit_cohorts()."""
+    G_a = np.asarray(G, dtype=np.float64)
+    z_a = np.asarray(z, dtype=np.float64)
+    p = len(z_a)
+    own_i = p if own is None else int(own)
+    v = np.asarray(sizes, dtype=np.float64)
+    cl = np.asarray(classes, dtype=np.int64)
+    rate_tab = np.asarray(tables["rate"], dtype=np.float64)
+    lw = rate_tab[cl].T.copy()
+    if active is not None:
+        lw[:, ~np.asarray(active, dtype=bool)] = -1e300
+    num_t = np.asarray(tables["number"], dtype=np.float64)
+    num_t = num_t / max(float(np.sum(num_t)), 1e-300)
+    lpk = np.log(np.maximum(num_t, 1e-300))
+    res = _sample_core(
+        G_a, z_a, float(N), lw, v, lpk, bool(gram), info,
+        coverage=coverage, link=link, least=least, leads=leads,
+        burn=burn, keep=keep, most=most, tol=tol,
+        heat=(1.0, 0.5, 0.25, 0.125),
+        seed=int(seed), backend=backend, own=own_i, sets_link=float(link),
+    )
+    pq = res["pq"]
+    pip = np.clip(pq.sum(axis=0), 0.0, 1.0)
+    sets_fmt = [
+        {"variants": ix.tolist(), "weights": w.tolist(), "purity": float(pu), "held": float(h), "probability": float(h), "real": float(r)}
+        for ix, w, pu, h, r in res["sets"]
+        if float(pu) >= float(link) - 1e-12
+    ]
+    sigs_fmt = [
+        {"variants": ix.tolist(), "weights": w.tolist(), "purity": float(pu), "held": float(h), "probability": float(h), "real": float(r)}
+        for ix, w, pu, h, r in res["signals"]
+    ]
+    return {
+        "pip": pip,
+        "effect": res["eff"],
+        "number": res["K"],
+        "sets": sets_fmt,
+        "signals": sigs_fmt,
+        "sweeps": int(res["sweeps"]),
+        "error": float(res["error"]),
+        "record": {
+            "classes": np.bincount(cl[:own_i], minlength=int(rate_tab.shape[0])).astype(np.float64),
+            "mass": np.array(
+                [pq[:, :own_i][:, cl[:own_i] == c].sum(axis=1) for c in range(int(rate_tab.shape[0]))],
+                dtype=np.float64,
+            ),
+            "number": res["K"],
+            "draws": [(cl[g].tolist(), s.tolist()) for g, s in res["draws"]],
+        },
+    }

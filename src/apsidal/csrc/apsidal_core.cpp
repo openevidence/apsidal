@@ -3104,7 +3104,7 @@ struct Tiles {
             #endif
             for(int j=0;j<columns;++j){
                 const Real u=Y[size_t(j)*r+k],v=Y[size_t(j)*r+k+1];
-#ifdef _OPENMP
+#if defined(_OPENMP) && !defined(__clang__)
                 #pragma omp simd
 #endif
                 for(int i=0;i<width;++i){

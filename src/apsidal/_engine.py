@@ -28,7 +28,7 @@ SQN = 2.0
 
 
 def _f(a) -> np.ndarray:
-    return np.ascontiguousarray(a, dtype=np.float64)
+    return np.require(a, dtype=np.float64, requirements=("C", "A"))
 
 
 def _i(a):
@@ -171,8 +171,8 @@ class Reference:
         if sp.issparse(M):
             M.sort_indices()
             a = (
-                np.ascontiguousarray(M.indptr, dtype=np.int64),
-                np.ascontiguousarray(M.indices, dtype=np.int32),
+                np.require(M.indptr, dtype=np.int64, requirements=("C", "A")),
+                np.require(M.indices, dtype=np.int32, requirements=("C", "A")),
                 _f(M.data),
             )
             self.keep.append(a)

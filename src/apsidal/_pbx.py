@@ -156,6 +156,15 @@ def _validate_shard_table(t: Any, n_axis: int, other_axis: int, label: str) -> t
         raise PbxError(f"Shard table {label!r} invalid index_width {width}")
     if other_axis > _MAX_AXIS_DIM:
         raise PbxError(f"Shard table {label!r} index axis {other_axis} exceeds int32 limit")
+    for i in range(n_sh):
+        raw_i = int(t["raw"][i])
+        nnz_i = int(t["values"][i])
+        rows_i = int(starts[i + 1]) - int(starts[i])
+        if raw_i > _MAX_DECOMPRESS_BYTES or 4 * rows_i + nnz_i * (width + 1) > raw_i:
+            raise PbxError(
+                f"Shard table {label!r} shard {i} impossible geometry: "
+                f"rows={rows_i}, nnz={nnz_i}, width={width}, raw={raw_i}"
+            )
     return starts, width, codec
 
 
@@ -737,7 +746,11 @@ def pbx_summary(source: str | os.PathLike[str] | PbxReader) -> dict[str, Any]:
 
 
 
-_RECOGNIZED_DONOR_COLS = ("donor", "donor_id", "sample", "individual")
+_RECOGNIZED_DONOR_COLS = (
+    "donor", "donor_id", "sample", "sample_id", "individual", "individual_id",
+    "patient", "patient_id", "subject", "subject_id", "mouse", "mouse_id",
+    "animal", "animal_id", "biosample", "biosample_id", "participant", "participant_id", "case", "case_id",
+)
 
 
 def validate_pbx_genotype_alignment(
@@ -746,10 +759,19 @@ def validate_pbx_genotype_alignment(
     donor_col: str | None,
     sample_ids: Any = None,
     cell_type_col: str | None = None,
-    cell_type: str | None = None,
+    cell_type: str | Sequence[str] | None = None,
     cell_mask: Any = None,
 ) -> None:
     """Guard against silent donor-row scrambling and cell-level genotype pseudoreplication."""
+    if sample_ids is not None:
+        s_list = [str(x) for x in sample_ids]
+        if len(s_list) != len(set(s_list)):
+            seen: set[str] = set()
+            dups = [x for x in s_list if x in seen or seen.add(x)]
+            raise ValueError(
+                f"sample_ids contains duplicate entries (e.g. {dups[:5]}); "
+                "each row of X must map to a unique donor/sample ID."
+            )
     if donor_col is not None:
         if sample_ids is None:
             raise ValueError(
@@ -849,6 +871,10 @@ def read_pbx_expression(
             d_raw = np.asarray([str(x) for x in reader.cell_column(donor_col)], dtype=object)[idx_keep]
             if donors is not None:
                 sample_ids = [str(x) for x in donors]
+                if len(sample_ids) != len(set(sample_ids)):
+                    seen_d: set[str] = set()
+                    dups_d = [x for x in sample_ids if x in seen_d or seen_d.add(x)]
+                    raise ValueError(f"Duplicate entries in donors/sample_ids are not allowed: {dups_d[:5]}")
                 present = set(d_raw.tolist())
                 missing = [d for d in sample_ids if d not in present]
                 if missing:
@@ -862,6 +888,10 @@ def read_pbx_expression(
             if donors is not None:
                 bc_map = {b: i for i, b in enumerate(bcs)}
                 sample_ids = [str(x) for x in donors]
+                if len(sample_ids) != len(set(sample_ids)):
+                    seen_b: set[str] = set()
+                    dups_b = [x for x in sample_ids if x in seen_b or seen_b.add(x)]
+                    raise ValueError(f"donors/sample_ids contains duplicate entries (e.g. {dups_b[:5]})")
                 missing = [b for b in sample_ids if b not in bc_map]
                 if missing:
                     raise ValueError(f"Requested barcode(s) not present after filtering: {missing[:5]}")

@@ -65,3 +65,42 @@ Retiring `_finemap.py`, `_multi.py`, `_meta_n.py`, `_pairs.py`, and `_coloc.py` 
 - `_link.py:291` (`0.5` log-length balance factor in `1 + 0.5 * log1p(L_g / d0)`): **OPEN_SENSITIVE / CLIFF** (smooth biological promoter-vs-gene-body balance prior; `0.5x = 0.25` preserves long-gene intronic/3'UTR recall `100/100` but drops short-promoter-inside-mega-gene specificity `100/100 -> 0/100`, `1.0x = 0.50` achieves `79/100` long intronic, `100/100` 3'UTR, `100/100` short-vs-mega, and `100/100` short-upstream-in-mega, while `2.0x = 1.00` over-penalizes long gene bodies to `0/100`; `0` null FPs across all three settings). Tracked openly alongside `d0 = 10_000.0` and `decay = 0.75`.
 - `apsidal_core.cpp` `panel_forest` (`block = 64`, `width = 16`, `columns = 6`, `0x1p40`): `INFRA/TILE` & `DERIVED` exact quantization constants matching `Forest::rank` (`2^40`); zero behavioral change (`0.0` exact MST gap across all block sizes).
 - `_insample.py:1510` (`noise_est > 2.0` for `diagnostics['reference_ld_suspected']`): diagnostic-only boolean flag (zero effect on inference).
+
+## `src/apsidal/_cohorts.py` (`v0.19.0` Multi-Cohort, Patchy-LD, & Rounded-Input Module)
+
+- **AST Numeric Literal Count:** `849` total (`281` non-trivial excluding `{-1, 0, 1, 2}`).
+- **Live `0.5x / 2x` Sensitivity Sweep (`12` Real 1000G GRCh38 Blocks, `K = 2` Signal + `12` Nulls per Config):**
+
+| Mode | Config | Recall | Coverage | # CS | Null FPs |
+|---|---|---:|---:|---:|---:|
+| `Others_EUR_AMR` | `default` | `0.1667` | `0.6667` | `6` | `0/12` |
+| `Others_EUR_AMR` | `ERRORS_0.5x` | `0.2500` | `0.6000` | `10` | `1/12` |
+| `Others_EUR_AMR` | `ERRORS_2.0x` | `0.0417` | `1.0000` | `1` | `0/12` |
+| `Others_EUR_AMR` | `WORTH_0.5x` | `0.1667` | `0.6667` | `6` | `0/12` |
+| `Others_EUR_AMR` | `WORTH_2.0x` | `0.1667` | `0.6667` | `6` | `0/12` |
+| `Others_EUR_AMR` | `SCATTER_0.5x` | `0.1667` | `0.6667` | `6` | `0/12` |
+| `Others_EUR_AMR` | `SCATTER_2.0x` | `0.1667` | `0.6667` | `6` | `0/12` |
+| `Others_EUR_AMR` | `WRONG_0.5x` | `0.1667` | `0.6667` | `6` | `0/12` |
+| `Others_EUR_AMR` | `WRONG_2.0x` | `0.1667` | `0.6667` | `6` | `0/12` |
+| `Same_z2dec` | `default` | `0.6667` | `1.0000` | `16` | `0/12` |
+| `Same_z2dec` | `LARGEST_0.5x` | `0.6667` | `1.0000` | `16` | `0/12` |
+| `Same_z2dec` | `LARGEST_2.0x` | `0.6667` | `1.0000` | `16` | `0/12` |
+| `Same_z2dec` | `SCATTER_0.5x` | `0.6667` | `1.0000` | `16` | `0/12` |
+| `Same_z2dec` | `SCATTER_2.0x` | `0.6667` | `1.0000` | `16` | `0/12` |
+| `Same_z2dec` | `link=0.25` | `0.8750` | `1.0000` | `21` | `0/12` |
+| `Same_z2dec` | `link=0.5` | `0.6667` | `1.0000` | `16` | `0/12` |
+| `Same_z2dec` | `link=0.75` | `0.3750` | `1.0000` | `9` | `0/12` |
+
+### Constant Classification Table (`src/apsidal/_cohorts.py`)
+
+| Symbol / Literal | Value | Classification | Evidence (`0.5x -> 2x` Recall Span / Behavior) |
+|---|---|---|---|
+| `ERRORS` (`_cohorts.py:18`) | `0.30 * 0.82^k` (`(0.30, 0.246, 0.2017, 0.1654, 0.1356, 0.1112)` — smooth monotone decay) | **`OPEN_CLIFF`** | `Others_EUR_AMR` recall moves `20.8 pp` across `0.5x -> 2x` (`0/12` null FPs at default & `2x`, `1/12` null FP at `0.5x`). Empirical cross-study LD-mismatch error prior; tracked open cliff for future empirical-Bayes replacement. |
+| `WORTH` (`_cohorts.py:19`) | `1300.0` | **`OPEN_CLIFF`** | `Others_EUR_AMR` recall moves `0.0 pp` across `0.5x -> 2x` (`0/12` null FPs). Effective LD-worth prior scale; tracked open cliff for data-driven replacement. |
+| `CohortMatrix` Wilson refusal (`m >= 10, p_low > 0.10` at `z = 2.576`) | `10`, `0.10`, `2.576` | **`DERIVED`** | Continuous 99% Wilson lower-confidence-bound test on incompatible-frequency fraction (smoothly monotone in `m`, eliminating the `p=100` vs `p=101` step cliff). |
+| `SCATTER` (`_cohorts.py:22`) | `0.1` | **`HARMLESS_FLAT`** | `Others_EUR_AMR` recall moves `0.0 pp` across `0.5x -> 2x` (`0/12` null FPs). |
+| `LARGEST` (`_cohorts.py:20`) | `(0.03, 0.001)` | **`HARMLESS_FLAT`** | `Same_z2dec` recall moves `0.0 pp` across `0.5x -> 2x` (`0/12` null FPs). Duplicate-variant clash threshold. |
+| `WRONG` (`_cohorts.py:21`) | `100` | **`INFRA/TILE`** | Maximum per-cohort outlier-column cap (`0.0 pp` across `50..200`, `0/12` null FPs). |
+| `link` (`fit_cohorts` default) | `0.5` | **`DERIVED` / Convention** | Standard SuSiE / FINEMAP credible-set purity convention (`min |r| >= 0.5`; caller-configurable). |
+| `strong()` `eff_least` (`min(30, max(9, 0.75*N))`) | `30.0`, `9.0`, `0.75` | **`DERIVED` / Initialization** | Smoothly caps initial greedy warm-start chi-square threshold for small-`p` (`N < 40`) loci without affecting MCMC posterior target or `N >= 40` loci. |
+| `odd()` chi-square screen (`least = 9.0`) | `9.0` (`3 SD`) | **`OPEN_CLIFF`** | Candidate outlier screen (`12.5 pp` recall span across `4.5..18.0` on `Same_z2dec`, `0/12` null FPs); tracked for future empirical-Bayes replacement. |

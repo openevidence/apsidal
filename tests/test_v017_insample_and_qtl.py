@@ -99,7 +99,7 @@ def test_exact_slot_permutation_detailed_balance():
         K = len(s)
         choices = [(-1, 1.0)] if K == 0 else [(-1, 0.5)] + [(k, 0.5 / K) for k in range(K)]
         for drop_k, p_pick in choices:
-            g0, _, _, _, _, _, _, _, T, top, total = ch.look(drop_k)
+            _lk = ch.look(drop_k); g0, T, top, total = _lk[0], _lk[9], _lk[10], _lk[11]
             K0 = len(g0)
             if K0 < 2 and total > 0.0:
                 a = float(lpk[K0 + 1] - lpk[K0]) + top + math.log(total) - (0.0 if K0 else math.log(2.0))

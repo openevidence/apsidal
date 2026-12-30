@@ -11,7 +11,7 @@ APSIDAL maps likely causal genetic variants from GWAS summary statistics, multi-
 Out-of-sample linkage disequilibrium (LD) panels, allele flips, uneven per-variant sample sizes, and polygenic backgrounds routinely cause summary-statistic fine-mappers to emit false credible sets. APSIDAL addresses these failure modes inside a single probabilistic model:
 
 - **Robust to mismatched LD:** Learns local LD mismatch, allele flips, and isolated summary-statistic outliers per locus rather than trusting the reference panel blindly.
-- **Multi-ancestry & multi-trait ready:** Combines up to 16 cohorts with missing-variant LD projection and uneven sample sizes, tests multi-signal colocalization without fixed-prior distortion, and links credible sets to target genes.
+- **Multi-ancestry, consortium & multi-trait ready:** Combines cohorts across exact in-sample LD (`Same`), weighted reference haplotypes (`CohortPanel`), drifted single-population matrices (`CohortMatrix`), and multi-ancestry mixtures (`CohortMixture`, including standard-error-only ancestry inference via `makeup()`), handling rounded summary statistics, missing variants, uneven per-variant sample sizes, and isolated summary-statistic typos in one joint model (`fit_cohorts()`), alongside multi-signal colocalization (`coloc()`, `coloc_cohorts()`) and variant-to-gene linking.
 - **Individual-level eQTLs & crowded loci:** Includes a dedicated matrix-free sampler for individual-level cis-eQTLs (`finemap_qtl`) and exact in-sample LD regions with up to 127 signals (`finemap_insample`), alongside Ledoit-Wolf shrinkage (`Panel`) for same-population panels.
 - **Direct `.pbx` single-cell ingestion:** Reads local or HTTP(S) Range `.pbx` v1 single-cell files directly into `finemap_qtl()` and `coloc()` with no extra required dependencies.
 - **Calibrated under the null:** Keeps false credible sets at zero across pure fine-mapping nulls and eliminates false distinct-signal calls across colocalization null suites.
@@ -22,7 +22,7 @@ Out-of-sample linkage disequilibrium (LD) panels, allele flips, uneven per-varia
 pip install apsidal
 ```
 
-To install from source using only the pure-Python fallback without compiling C++, set `APSIDAL_PURE_PYTHON=1`. Optional extras install CUDA support (`pip install "apsidal[cuda]"`) or development tools (`pip install "apsidal[dev]"`).
+To install from source using only the pure-Python fallback without compiling C++, set `APSIDAL_PURE_PYTHON=1`. Optional extras install CUDA support (`pip install "apsidal[cuda]"`), or development tools (`pip install "apsidal[dev]"`).
 
 ## Quick Start
 
@@ -33,8 +33,9 @@ import apsidal
 res = apsidal.finemap(z, R, n=n_vec)
 print(res.pip.shape, len(res.credible_sets))
 
-# 2. Multi-ancestry fine-mapping across cohorts
+# 2. Multi-ancestry & patchy-consortium fine-mapping (exact, panel, or mixture LD)
 joint = apsidal.finemap_multi_ancestry([z_eur, z_eas, z_afr], [R_eur, R_eas, R_afr])
+meta = apsidal.fit_cohorts([apsidal.Same(ix, z_a, d_a, R_a), apsidal.Others(ix, z_b, d_b, apsidal.CohortMatrix(R_b, f_b, g_b))], p=len(z_a))
 
 # 3. Multi-signal colocalization with empirical-Bayes batch priors
 col = apsidal.coloc(z_gwas, z_eqtl, R)
@@ -79,7 +80,7 @@ For summary statistics with external LD, `finemap()` fits a causal-block Bayesia
 
 - **Use `finemap(z, R)`** whenever LD comes from a separate or mismatched reference panel, when a region has at most 12 signals, or for small individual-genotype eQTL cohorts (`n <= 150`).
 - **Use `finemap_insample(z, R)`** for exact in-sample LD (especially with more than 12 signals per region), and **`finemap_qtl(X, y)`** for moderate-to-large individual-genotype cis-eQTL cohorts (`n >= 300`).
-- **Known tradeoffs:** Exact reversible MCMC is slower than variational approximations on dense 50-signal regions (minutes vs seconds) in exchange for higher recall and lower false-positive rates. Strong polygenic backgrounds can still produce occasional false credible sets, especially in `finemap_insample()`, and `finemap_insample()` expects full-precision LD and z-scores.
+- **Known tradeoffs:** Exact reversible MCMC is slower than variational approximations on dense 50-signal regions (minutes vs seconds) in exchange for higher recall and lower false-positive rates. Strong polygenic backgrounds can still produce occasional false credible sets, especially in `finemap_insample()`, and use `fit_cohorts([Same(...)])` when exact in-sample summary statistics or LD matrices have been rounded or contain missing variants.
 
 ## Documentation, Citation & License
 

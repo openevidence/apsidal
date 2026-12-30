@@ -1,4 +1,4 @@
-# APSIDAL Method Overview (v0.17.0)
+# APSIDAL Method Overview (v0.19.0)
 
 APSIDAL v0.16.0 implements a single unified causal-block Bayesian fine-mapping and colocalization engine (`src/apsidal/csrc/apsidal_core.cpp`, `src/apsidal/_engine.py`, `src/apsidal/_reference.py`, `src/apsidal/_api.py`, `src/apsidal/_spectral.py`, `src/apsidal/_link.py`).
 
@@ -39,3 +39,8 @@ For individual-level genotype-phenotype data (`finemap_qtl(X, y, covariates=C)`)
 2. **Exact Slot-Permutation Detailed Balance, ISIR, DEO Parallel Tempering & Purity-Filtered Credible Sets:** Supports up to $K_{\max} = 127$ simultaneous causal signals with $O(K p)$ rank-1 Schur updates (bounded LRU cache of LD rows for `finemap_qtl`). On every birth move, the newly inserted variant swaps with a uniformly drawn slot $u \in \{0, \dots, K\}$ (the exact inverse of `leave(u)`), guaranteeing exact ordered-tuple detailed balance ($\|\pi P - \pi\|_1 \le 10^{-13}$). Returned `credible_sets` are built from LD-restricted purity-aware sets (`|r| >= min_purity`) filtered strictly by `real >= coverage` and `purity >= min_purity`.
 3. **Unified Ledoit-Wolf (2020) Analytical Nonlinear Shrinkage (`Panel(R)`):** For un-regularized same-population external panels (`panel_n=`), applies the Marchenko-Pastur Epanechnikov Hilbert-transform eigenvalue estimator (Ledoit & Wolf 2020, eq. 4.8) with exact $|X| > 50$ asymptotic tail and trace-normalized spectral marginal likelihood.
 4. **Canonical Duplicate Grouping & Scope Boundary:** Deterministic sign-aligned $|z|$-bucket collapsing of exact $|r| = 1$ variants provides exact `0.0` sample-perm, sign-flip, scale, and covariate-rotation invariance. Mismatched, cross-ancestry, or allele-flipped external LD panels must use `apsidal.finemap()`; heavy-tailed quantitative traits should be Blom rank inverse-normal transformed before calling `finemap_qtl()`.
+
+
+## Multi-Cohort, Patchy-LD, & Rounded-Input Inference (`v0.19.0`)
+
+`fit_cohorts()` extends the exact in-sample Normal-Jeffreys reversible-jump MCMC kernel to heterogeneous summary-statistic cohorts (`Same`, `Others`, `CohortPanel`, `CohortMatrix`, `CohortMixture`) via Woodbury sufficient-statistic compression (`together()`), Sterbenz-safe minor-allele variance (`varies()`), automatic per-variant sample-size inference from standard errors (`measured_in()`), SE-only ancestry composition (`makeup()`), and explicit per-cohort outlier columns (`own < p`). Pairwise trait colocalization across cohort outputs is computed by `coloc_cohorts()`.

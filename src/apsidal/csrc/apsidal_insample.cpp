@@ -82,15 +82,15 @@ static inline D dot(const F* a, const F* b, int n) {
 struct View {
   int p = 0;
   vector<int> id;
-  vector<D> z, in, lw, res, h, W, T; // z-score, 1 / info, log w by scale; of the last look: residual, variance left, log weights by scale, weights
-  D sum = 0;                     // of T
+  vector<D> z, in, lw, err, res, h, W, T; // z-score, 1 / info, log w by scale, 1.0 for error col; residual, var left, log W, T
+  D sum = 0, bad = 0;            // of T, of error columns among T
   vector<vector<D>> row;
   vector<int> slot, who;
   vector<int64_t> used;
   int64_t now = 0;
 };
 struct Problem {
-  int n, p, M, Kmax;
+  int n, p, M, Kmax, own;
   const F* X; // n > 0: p x n genotypes, rows of length 1; n = 0: p x p correlations
   D N;        // independent directions
   const D *z, *lw, *info; // z-scores; log w, scale by scale; information on the effect of a variant relative to a z-score of variance 1: its prior variance is v x info
@@ -104,12 +104,13 @@ struct Problem {
     V = View();
     V.p = (int)id.size();
     V.id = id;
-    for (vector<D>* a : {&V.z, &V.in, &V.res, &V.h, &V.T}) a->assign(V.p, 0.0);
+    for (vector<D>* a : {&V.z, &V.in, &V.err, &V.res, &V.h, &V.T}) a->assign(V.p, 0.0);
     for (vector<D>* a : {&V.lw, &V.W}) a->assign((size_t)V.p * M, NEVER);
     V.slot.assign(p, -1);
     for (int i = 0; i < V.p; i++) {
       V.z[i] = z[id[i]];
       V.in[i] = 1 / info[id[i]];
+      V.err[i] = id[i] >= own ? 1.0 : 0.0;
       for (int q = 0; q < M; q++) V.lw[(size_t)q * V.p + i] = lw[(size_t)q * p + id[i]];
     }
   }
@@ -137,11 +138,15 @@ struct Problem {
   }
   // the core: the places with most of the probability `act` seen so far
   void close(const vector<D>& act, int cap, int seats) {
-    vector<int> o(p);
-    std::iota(o.begin(), o.end(), 0);
-    std::nth_element(o.begin(), o.begin() + cap, o.end(), [&](int a, int b) { return act[a] != act[b] ? act[a] > act[b] : a < b; });
-    out.assign(o.begin() + cap, o.end());
-    o.resize(cap);
+    // Always keep all cohort-error columns (j >= own) inside core `o` so `out` holds only normalized genetic columns.
+    vector<int> gen(own);
+    std::iota(gen.begin(), gen.end(), 0);
+    const int gen_cap = std::min(own, cap);
+    std::nth_element(gen.begin(), gen.begin() + gen_cap, gen.end(), [&](int a, int b) { return act[a] != act[b] ? act[a] > act[b] : a < b; });
+    out.assign(gen.begin() + gen_cap, gen.end());
+    vector<int> o(gen.begin(), gen.begin() + gen_cap);
+    for (int j = own; j < p; j++) o.push_back(j);
+    cap = (int)o.size();
     std::sort(o.begin(), o.end());
     std::sort(out.begin(), out.end());
     open(core, o);
@@ -180,7 +185,7 @@ struct Chain {
   D I[KM][KM] = {{0}}, w[KM] = {0}, Q = 0, ld = 0;
   vector<D> res, var, B;
   // the last look: S without one member; its log likelihood; the sum of all weights is total x exp(top)
-  int K0 = 0, a0[KM];
+  int K0 = 0, e0 = 0, a0[KM];
   D I0[KM][KM], w0[KM], Q0 = 0, ld0 = 0, l0 = 0, top = 0, total = 0;
   Chain(Problem& P_, D b, uint64_t seed) : P(P_), r(seed), beta(b) {}
   View& view() { return P.full ? P.all : P.core; }
@@ -249,8 +254,19 @@ struct Chain {
         }
       }
     }
+    if (P.own < P.p) {
+      if (e0 < P.Kmax) {
+        const D x = P.lpk[e0 + 1] - P.lpk[e0] + std::log((D)(e0 + 1));
+        for (int q = 0; q < M; q++)
+          for (int j = 0; j < p; j++) V.W[(size_t)q * p + j] -= x * V.err[j];
+      } else {
+        for (int q = 0; q < M; q++)
+          for (int j = 0; j < p; j++)
+            if (V.err[j] == 0.0) V.W[(size_t)q * p + j] = NEVER;
+      }
+    }
   }
-  static void add_up(View& V, int M, D best) {
+  static void add_up(View& V, int M, D best, bool errors) {
     D* t = V.T.data();
     const int p = V.p;
     std::fill(V.T.begin(), V.T.end(), 0.0);
@@ -267,6 +283,9 @@ struct Chain {
       for (int j = a; j < std::min(a + 64, p); j++) s += t[j];
       V.sum += s;
     }
+    V.bad = 0;
+    if (errors)
+      for (int j = 0; j < p; j++) V.bad += V.err[j] * t[j];
   }
   static D largest(const View& V) {
     D b = NEVER;
@@ -281,8 +300,9 @@ struct Chain {
     View& V = view();
     const int p = V.p;
     K0 = 0;
+    e0 = 0;
     for (int a = 0; a < K; a++)
-      if (a != k) a0[K0++] = a;
+      if (a != k) a0[K0++] = a, e0 += (g[a] < P.own);
     if (k < 0) {
       for (int a = 0; a < K; a++) {
         w0[a] = w[a];
@@ -318,15 +338,16 @@ struct Chain {
       for (int i = 0; i < U.p; i++) {
         const size_t o = i == seat ? (size_t)(-1 - P.where[g[k]]) : (size_t)(std::lower_bound(P.cum.begin(), P.cum.end() - 1, r.u() * P.cum.back()) - P.cum.begin());
         const int j = U.id[i] = P.out[o];
-        U.z[i] = (F)P.z[j];
-        U.in[i] = (F)(1 / P.info[j]);
-        for (int q = 0; q < P.M; q++) U.lw[(size_t)q * U.p + i] = (F)(P.lw[(size_t)q * P.p + j] - P.lq[o]);
+        U.z[i] = P.z[j];
+        U.in[i] = 1 / P.info[j];
+        U.err[i] = j >= P.own ? 1.0 : 0.0;
+        for (int q = 0; q < P.M; q++) U.lw[(size_t)q * U.p + i] = P.lw[(size_t)q * P.p + j] - P.lq[o];
         D c[KM], x = P.z[j], h = 1;
         for (int a = 0; a < K0; a++) x -= w0[a] * (c[a] = P.corr(j, g[a0[a]]));
         for (int a = 0; a < K0; a++)
           for (int b = 0; b < K0; b++) h -= c[a] * I0[a][b] * c[b];
-        U.res[i] = (F)x;
-        U.h[i] = (F)h;
+        U.res[i] = x;
+        U.h[i] = h;
       }
       weigh(U);
       for (int a = 0; a < K0; a++)
@@ -334,10 +355,10 @@ struct Chain {
           for (int i = 0; i < U.p; i++)
             if (U.id[i] == g[a0[a]]) shut(U, i);
       best = std::max(best, largest(U));
-      add_up(U, P.M, best);
+      add_up(U, P.M, best, P.own < P.p);
     }
     if (best <= NEVER) return false;
-    add_up(V, P.M, best);
+    add_up(V, P.M, best, P.own < P.p);
     top = best;
     total = V.sum + (P.full ? 0 : P.rest.sum);
     return total > 0;
@@ -486,11 +507,24 @@ struct Chain {
     D* bb = &B[(size_t)b * p];
     for (int i = 0; i < p; i++) std::swap(ba[i], bb[i]);
   }
-  D step() {
+  bool step(D* more_out, D* effect_out) {
     const int k = K && r.u() < 0.5 ? (int)(r.u() * K) : -1;
-    if (!look(k)) return 0;
+    if (!look(k)) return false;
     D more = 0;
-    if (K0 < P.Kmax && total > 0) more = 1 / (1 + std::exp(-(P.lpk[K0 + 1] - P.lpk[K0] + top + std::log(total) - (K0 ? 0 : std::log(2.0)))));
+    const bool can_add = P.own == P.p ? (K0 < P.Kmax) : (K0 < KM - 1);
+    if (can_add && total > 0) {
+      D delta = 0.0;
+      if (P.own == P.p) {
+        delta = P.lpk[K0 + 1] - P.lpk[K0];
+      } else if (e0 < P.Kmax) {
+        delta = P.lpk[e0 + 1] - P.lpk[e0] + std::log((D)(e0 + 1)) - std::log((D)(K0 + 1));
+      } else {
+        delta = -std::log((D)(K0 + 1));
+      }
+      more = 1 / (1 + std::exp(-(delta + top + std::log(total) - (K0 ? 0 : std::log(2.0)))));
+    }
+    *more_out = more;
+    *effect_out = (P.own == P.p) ? 1.0 : ((e0 < P.Kmax && total > 0.0) ? std::max(0.0, 1.0 - (view().bad + (P.full ? 0.0 : P.rest.bad)) / total) : 0.0);
     if (r.u() < more) {
       int j, q;
       draw(&j, &q);
@@ -502,7 +536,7 @@ struct Chain {
       }
     } else if (k >= 0)
       leave(k);
-    return more;
+    return true;
   }
 };
 // location distribution of every signal of every sweep
@@ -576,7 +610,7 @@ static void cover(const Problem& P, const Rows& A, int n, D level, D least, int 
   vector<D> w(P.p, 0);
   for (size_t e = 0; e < A.ix.size(); e++) w[A.ix[e]] += A.val[e];
   vector<int> on, to(P.p, -1);
-  for (int j = 0; j < P.p; j++)
+  for (int j = 0; j < P.own; j++)
     if (w[j] > 0.0) {
       to[j] = (int)on.size();
       on.push_back(j);
@@ -757,13 +791,14 @@ extern "C" {
 // pq (M x p: probability that a variant has an effect, by scale), eff (posterior mean effects, z-score scale), Kh (number of effects); swaps:
 // accepted changes between chains per sweep. `keep` sweeps, then twice as many until no PIP has a standard error above tol, at most `most`; run: sweeps, largest standard error
 void* insample_run(int n, int p, const float* X, const double* z, const double* info, double N, const double* lw, int M, const double* v, int Kmax, const double* lpk, int C, const double* beta, int burn,
-              int keep, int most, double tol, int cap, int seats, uint64_t seed, double level, double least, double link, int leads, double* pq, double* eff, double* Kh, double* swaps,
+              int keep, int most, double tol, int cap, int seats, uint64_t seed, double level, double least, double link, int leads, int own, double sets_link, double* pq, double* eff, double* Kh, double* swaps,
               double* run) {
   using namespace apsidal_insample;
-  if (p <= 0 || M <= 0 || M > MM || Kmax < 0 || C <= 0 || N < 2.0 || cap <= 0 || seats <= 0) return new Out;
+  if (p <= 0 || M <= 0 || M > MM || Kmax < 0 || C <= 0 || N < 2.0 || cap <= 0 || seats <= 0 || own < 0 || own > p) return new Out;
   Problem P;
   P.n = n;
   P.p = p;
+  P.own = own;
   P.M = M;
   P.Kmax = std::min(Kmax, KM - 1);
   P.X = X;
@@ -786,7 +821,7 @@ void* insample_run(int n, int p, const float* X, const double* z, const double* 
   Error E(p, keep);
   D err = 0;
   vector<D> act(p, 0);
-  const bool cut = p > cap + seats;
+  const bool cut = own > cap + seats;
   const int one = cut ? burn / 4 : 0, two = one + (burn - one) / 2; // first phase: only the first chain, all places. The core is chosen at its end, and once more
   for (int it = 0;; it++) {
     const bool on = it >= burn, store = on && kept % every == 0;
@@ -841,10 +876,17 @@ void* insample_run(int n, int p, const float* X, const double* z, const double* 
         x.put(k, j, q);
       }
       for (int t = 0; t < (it < one ? 4 : 2); t++) {
-        const D a = x.step();
-        if (i == 0 && on) {
-          Kh[x.K0] += 0.5 * (1 - a);
-          Kh[x.K0 + 1] += 0.5 * a;
+        D a = 0, b = 1;
+        if (x.step(&a, &b)) {
+          if (i == 0 && on) {
+            const D inc = a * b;
+            Kh[x.e0] += 0.5 * (1.0 - inc);
+            if (x.e0 < P.Kmax) Kh[x.e0 + 1] += 0.5 * inc;
+          }
+        } else if (i == 0 && on) {
+          int e_cur = 0;
+          for (int ka = 0; ka < x.K; ka++) e_cur += (x.g[ka] < P.own);
+          if (e_cur <= P.Kmax) Kh[e_cur] += 0.5;
         }
       }
     }
@@ -886,7 +928,7 @@ void* insample_run(int n, int p, const float* X, const double* z, const double* 
   run[0] = kept;
   run[1] = err;
   if (level > 0) {
-    cover(P, A, rows, level, level, leads, 0, true, &o->sets);
+    cover(P, A, rows, level, level, leads, sets_link, true, &o->sets);
     cover(P, A, rows, level, least, leads, link, false, &o->signals);
   }
   return o;

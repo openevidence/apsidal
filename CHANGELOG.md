@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.19.0] - 2026-12-29
+
+### Added
+- **Multi-cohort, rounded-input & patchy-LD consortium fine-mapping (`apsidal._cohorts`):** Added `Same`, `Others`, `CohortPanel`, `CohortMatrix`, `CohortMixture`, `makeup()`, `measured_in()`, `fit_cohorts()`, and `coloc_cohorts()` backed by an FP64 `own` error-column seam and `|r| >= 0.5` purity filter in `apsidal_insample.cpp` plus a statistically equivalent pure-Python twin (`0` C++ calls under `APSIDAL_DISABLE_NATIVE=1`). Handles rounded `beta/se`, quantized `z` / `float16` `R`, missing variants, per-variant sample sizes (`share="auto"`), standard-error-only ancestry inference (`CohortMixture(..., f=None, d=d)`), wrong-origin LD refusal, and extreme single-variant typos with zero-leakage analytic default priors and `0.0` variant/cohort/sign-flip invariance.
+- **Bit-exact backward compatibility:** Preserves `0.000000e+00` drift vs `v0.18.0` across `finemap()`, `finemap_insample()`, `finemap_qtl()`, and `coloc()` when called with complete exact inputs.
+
+### Security & Hardening
+- **`.pbx` shard pre-allocation DoS guard (`apsidal._pbx:_validate_shard_table`):** Validates `raw_i <= 2 GiB` and `4 * rows + nnz * (width + 1) <= raw_i` before allocating CSR buffers or decompressing shards, turning malformed high-`nnz` headers into instant `PbxError` with zero memory spike.
+- **Aligned C++20 FFI buffers (`apsidal._engine`, `apsidal._insample`):** Enforced `np.require(..., requirements=("C", "A"))` across native buffer boundaries for `NumPy 2.x` unaligned view safety, plus minor typing (`cell_type: str | Sequence[str] | None`) and Clang `#pragma omp simd` guard polishes.
+
 ## [0.18.0] - 2026-12-29
 
 ### Added & Improved
@@ -9,7 +19,7 @@
 
 ### Fixed (Including Breaking `.pbx` Safety Guard)
 - **Mandatory `.pbx` donor alignment & anti-pseudoreplication (`apsidal._pbx`, `_insample.py`, `_api.py`):** Passing a `.pbx` input with `donor_col` now requires explicit `sample_ids` (preventing silent lexicographic genotype-row scrambling); passing a multi-cell-per-donor `.pbx` without `donor_col` (including multi-label `cell_type` sequences) now raises `ValueError`; duplicate `gene/name` or `gene/id` lookups raise `PbxError`; and `read_pbx_expression(..., donor_col=None)` hoists `reader.barcodes()` out of the per-cell loop (`O(n_cells)` instead of `O(n_cells^2)`, `2.05 s` on 48,772-cell `SRR37077292.pbx`).
-- **Bit-exact fine-mapping & colocalization parity:** `0.000000e+00` drift vs `v0.17.1` across all 12 `open_eval --mode full` metrics and all 1,850 colocalization pairs (`POOLED_360` AUROC `0.8929`, `75` TP@0.50, `34` TP@0.80, `0` FP, `5/1,250` H4, `0/1,250` H3, `lbf5` `p1_per_snp`-invariance `1.78e-15`).
+- **Bit-exact fine-mapping & colocalization parity:** `0.000000e+00` drift vs `v0.17.1` across all 12 `open_eval --mode full` metrics and all 1,850 colocalization pairs (`POOLED_360` AUROC `0.8929`, `75` TP / `1` FP@0.50, `34` TP / `0` FP@0.80, `5/1,250` H4, `0/1,250` H3, `lbf5` `p1_per_snp`-invariance `1.78e-15`).
 
 ## [0.17.1] - 2026-12-28
 

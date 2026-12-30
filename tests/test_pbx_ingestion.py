@@ -650,3 +650,83 @@ def test_pbx_duplicate_gene_symbol_or_id_raises_ambiguous_pbx_error(tmp_path):
     assert res["gene_name"] == "G1" and res["gene_id"] == "ENSG001.1"
     res3 = apsidal.read_pbx_expression(pb, gene="ENSG003", donor_col="donor")
     assert res3["gene_name"] == "G3"
+
+
+def test_pbx_prealloc_dos_bomb_rejected(tmp_path: Path) -> None:
+    """Malformed .pbx claiming nnz=10^9 in a tiny raw shard raises PbxError before CSR allocation."""
+    import json
+    import zlib
+    from apsidal._pbx import HEADER, PbxError, PbxReader, write_pbx_v1
+
+    bomb_p = tmp_path / "dos_bomb.pbx"
+    write_pbx_v1(
+        bomb_p,
+        np.array([[1.0, 0.0], [0.0, 2.0]], dtype=np.float32),
+        gene_names=["G0", "G1"],
+        barcodes=["C0", "C1"],
+    )
+    raw = bytearray(bomb_p.read_bytes())
+    hdr = list(HEADER.unpack(bytes(raw[:64])))
+    dir_off, dir_len = hdr[6], hdr[7]
+    dj = json.loads(zlib.decompressobj(-15).decompress(bytes(raw[dir_off : dir_off + dir_len])).decode("utf-8"))
+    dj["counts"]["cells"]["values"] = [10**9]
+    dj["counts"]["genes"]["values"] = [10**9]
+    new_raw = json.dumps(dj).encode("utf-8")
+    co = zlib.compressobj(level=6, method=zlib.DEFLATED, wbits=-15)
+    new_packed = co.compress(new_raw) + co.flush()
+    out_b = bytearray(raw[:dir_off]) + bytearray(new_packed)
+    hdr[7], hdr[8], hdr[9], hdr[11] = len(new_packed), len(new_raw), zlib.crc32(new_packed) & 0xFFFFFFFF, len(out_b)
+    hdr[-1] = zlib.crc32(HEADER.pack(*hdr)[:-4]) & 0xFFFFFFFF
+    out_b[:64] = HEADER.pack(*hdr)
+    bomb_p.write_bytes(bytes(out_b))
+
+    with pytest.raises(PbxError, match="impossible geometry"):
+        with PbxReader(bomb_p) as reader:
+            reader.read_counts_csr()
+
+
+def test_pbx_widened_donor_cols_and_duplicate_sample_ids_rejected(tmp_path):
+    """Widened repeated-donor columns (patient/subject/mouse/etc.) trigger pseudoreplication guard,
+    and duplicate sample_ids are explicitly rejected with ValueError."""
+    from apsidal._pbx import validate_pbx_genotype_alignment, write_pbx_v1
+
+    pbx_path = tmp_path / "patient_cells.pbx"
+    mat = np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]], dtype=np.float32)
+    write_pbx_v1(
+        pbx_path, mat,
+        barcodes=["c0", "c1", "c2", "c3"],
+        gene_names=["G0", "G1"],
+        gene_ids=["G0", "G1"],
+        cell_columns={"patient": ["P1", "P1", "P2", "P2"]},
+    )
+    with pytest.raises(ValueError, match="repeated cells per donor"):
+        validate_pbx_genotype_alignment(pbx_path, donor_col=None, sample_ids=None)
+    with pytest.raises(ValueError, match="duplicate"):
+        validate_pbx_genotype_alignment(pbx_path, donor_col="patient", sample_ids=["P1", "P1"])
+    with pytest.raises(ValueError, match="Duplicate"):
+        read_pbx_expression(pbx_path, gene="G0", donor_col="patient", donors=["P1", "P1"])
+
+
+def test_no_unregistered_pbx_optional_extra():
+    """Verify installed package metadata declares no unregistered panbiota-pbx extra or requirement (works out-of-tree)."""
+    import importlib.metadata as im
+    try:
+        meta = im.metadata("apsidal")
+    except im.PackageNotFoundError:
+        pytest.skip("apsidal distribution metadata not installed in this environment")
+    extras = [str(e).lower() for e in (meta.get_all("Provides-Extra") or [])]
+    assert "pbx" not in extras, f"Unregistered pbx extra still advertised: {extras}"
+    reqs = [str(r).lower() for r in (im.requires("apsidal") or [])]
+    assert not any("panbiota-pbx" in r for r in reqs), f"Unregistered panbiota-pbx requirement found: {reqs}"
+
+
+def test_pbx_duplicate_sample_ids_rejected_even_when_donor_col_none(tmp_path):
+    """Duplicate sample_ids/donors raise ValueError even when donor_col=None."""
+    from apsidal._pbx import validate_pbx_genotype_alignment, write_pbx_v1
+    pbx_p = tmp_path / "dup_none.pbx"
+    mat = np.array([[5, 1], [8, 2], [3, 4], [9, 1]], dtype=np.int32)
+    write_pbx_v1(pbx_p, mat, gene_names=["G0", "G1"], barcodes=["C0", "C1", "C2", "C3"])
+    with pytest.raises(ValueError, match="duplicate"):
+        validate_pbx_genotype_alignment(pbx_p, donor_col=None, sample_ids=["C0", "C0"])
+    with pytest.raises(ValueError, match="duplicate"):
+        apsidal.read_pbx_expression(pbx_p, gene="G0", donor_col=None, donors=["C0", "C0"])

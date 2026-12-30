@@ -125,7 +125,7 @@ def _bind_library(lib: ctypes.CDLL) -> ctypes.CDLL:
         lib.insample_run.restype = _V
         lib.insample_run.argtypes = [
             _N, _N, _F, _D, _D, _C, _D, _N, _D, _N, _D, _N, _D,
-            _N, _N, _N, _C, _N, _N, ctypes.c_uint64, _C, _C, _C, _N,
+            _N, _N, _N, _C, _N, _N, ctypes.c_uint64, _C, _C, _C, _N, _N, _C,
             _D, _D, _D, _D, _D,
         ]
         lib.insample_size.argtypes = [_V, _L]
