@@ -88,3 +88,15 @@ For summary statistics with external LD, `finemap()` fits a causal-block Bayesia
 - **Verification contracts & open constants:** [CLAIM.md](CLAIM.md) · [Open Constants Audit](C3_CONSTANT_AUDIT.md)
 - **Citation:** See [CITATION.cff](CITATION.cff)
 - **License:** Apache-2.0. Copyright 2026 Alexander Tarashansky, OpenEvidence.
+
+## Citation
+
+```bibtex
+@software{tarashansky2026apsidal,
+  author  = {Tarashansky, Alexander and {OpenEvidence}},
+  title   = {APSIDAL: Zero-tuning-knob, LD-mismatch-robust statistical fine-mapping, empirical-Bayes multi-trait colocalization, and variant-to-gene linking},
+  year    = {2026},
+  url     = {https://github.com/openevidence/apsidal},
+  note    = {Corresponding author: OpenEvidence}
+}
+```
