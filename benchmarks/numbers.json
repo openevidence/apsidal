@@ -22460,7 +22460,7 @@
         }
       }
     },
-    "v041_sealed_tier_note": "v0.4.1 is a bug-fix and canonicalization patch over v0.4.0; 0 sealed slots were spent and v0.4.1 was not re-scored on the sealed tier.",
+    "v041_blind_eval_note": "v0.4.1 is a bug-fix and canonicalization patch over v0.4.0; 0 blind runs were spent and v0.4.1 was not re-scored on the blind.",
     "v041_gate7_flip2_150": {
       "v040_cov": 0.9712,
       "v041_cov": 0.9809,
