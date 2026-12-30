@@ -11,6 +11,9 @@
 // sampling importance resampling). Hotter chains (L to a power below 1) keep the sampler from getting stuck.
 #include <algorithm>
 #include <cmath>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <cstdint>
 #include <cstring>
 #include <numeric>
@@ -95,12 +98,13 @@ struct Problem {
   D N;        // independent directions
   const D *z, *lw, *info; // z-scores; log w, scale by scale; information on the effect of a variant relative to a z-score of variance 1: its prior variance is v x info
   vector<D> v, lpk; // scales; log P(K)
-  View all, core, rest;  // rest: a few variants drawn from those outside the core
+  vector<int> core_id;
+  int seats_n = 0, n_threads = 1;
   bool full = true;      // look at all variants
   vector<int> where, out; // place of a variant in the core, or -1 - its place among those outside
   vector<D> cum, lq;      // of those outside: cumulated probability to be drawn, log of the expected number of draws
   D corr(int i, int j) const { return i == j ? 1.0 : n ? dot(X + (size_t)i * n, X + (size_t)j * n, n) : (D)X[(size_t)i * p + j]; }
-  void open(View& V, const vector<int>& id) {
+  void open(View& V, const vector<int>& id) const {
     V = View();
     V.p = (int)id.size();
     V.id = id;
@@ -114,7 +118,7 @@ struct Problem {
       for (int q = 0; q < M; q++) V.lw[(size_t)q * V.p + i] = lw[(size_t)q * p + id[i]];
     }
   }
-  const D* R(View& V, int j) { // correlations of variant j with those of the view
+  const D* R(View& V, int j) const { // correlations of variant j with those of the view
     V.now++;
     if (V.slot[j] >= 0) {
       V.used[V.slot[j]] = V.now;
@@ -138,7 +142,6 @@ struct Problem {
   }
   // the core: the places with most of the probability `act` seen so far
   void close(const vector<D>& act, int cap, int seats) {
-    // Always keep all cohort-error columns (j >= own) inside core `o` so `out` holds only normalized genetic columns.
     vector<int> gen(own);
     std::iota(gen.begin(), gen.end(), 0);
     const int gen_cap = std::min(own, cap);
@@ -149,7 +152,8 @@ struct Problem {
     cap = (int)o.size();
     std::sort(o.begin(), o.end());
     std::sort(out.begin(), out.end());
-    open(core, o);
+    core_id = o;
+    seats_n = seats;
     where.assign(p, 0);
     for (int i = 0; i < cap; i++) where[o[i]] = i;
     D a = 1e-300, b = 1e-300;
@@ -169,15 +173,15 @@ struct Problem {
       cum[i] = c += q;
       lq[i] = std::log(std::max(q * seats, 1e-300));
     }
-    open(rest, vector<int>(seats, 0));
-    rest.row.assign(KM, vector<D>(seats));
+    // Per-chain core_v/rest_v are opened on each Chain after close()
     full = false;
   }
 };
 struct Chain {
-  Problem& P;
+  const Problem& P;
   Rng r;
   D beta;
+  View all_v, core_v, rest_v;
   int K = 0, g[KM] = {0}, m[KM] = {0};
   D C[KM][KM] = {{0}}; // correlations of the present set S
   D ll = 0;    // its log likelihood against none
@@ -187,8 +191,13 @@ struct Chain {
   // the last look: S without one member; its log likelihood; the sum of all weights is total x exp(top)
   int K0 = 0, e0 = 0, a0[KM];
   D I0[KM][KM], w0[KM], Q0 = 0, ld0 = 0, l0 = 0, top = 0, total = 0;
-  Chain(Problem& P_, D b, uint64_t seed) : P(P_), r(seed), beta(b) {}
-  View& view() { return P.full ? P.all : P.core; }
+  Chain(const Problem& P_, D b, uint64_t seed, const vector<int>& id) : P(P_), r(seed), beta(b) { P.open(all_v, id); }
+  void sync_core() {
+    P.open(core_v, P.core_id);
+    P.open(rest_v, vector<int>(P.seats_n, 0));
+    rest_v.row.assign(KM, vector<D>(P.seats_n));
+  }
+  View& view() { return P.full ? all_v : core_v; }
   D size(int k) const { return P.v[m[k]] * P.info[g[k]]; }
   bool fresh() { // all of this from the set
     View& V = view();
@@ -333,7 +342,7 @@ struct Chain {
     D best = largest(V);
     if (best <= NEVER && P.full) return false;
     if (!P.full) {
-      View& U = P.rest;
+      View& U = rest_v;
       const int seat = k >= 0 && P.where[g[k]] < 0 ? (int)(r.u() * U.p) : -1; // a present place outside the core keeps a seat
       for (int i = 0; i < U.p; i++) {
         const size_t o = i == seat ? (size_t)(-1 - P.where[g[k]]) : (size_t)(std::lower_bound(P.cum.begin(), P.cum.end() - 1, r.u() * P.cum.back()) - P.cum.begin());
@@ -360,7 +369,7 @@ struct Chain {
     if (best <= NEVER) return false;
     add_up(V, P.M, best, P.own < P.p);
     top = best;
-    total = V.sum + (P.full ? 0 : P.rest.sum);
+    total = V.sum + (P.full ? 0 : rest_v.sum);
     return total > 0;
   }
   // a place and a scale by their weights
@@ -369,7 +378,7 @@ struct Chain {
     View* V = &view();
     if (!P.full && u >= V->sum) {
       u -= V->sum;
-      V = &P.rest;
+      V = &rest_v;
     }
     const int p = V->p;
     const D* T = V->T.data();
@@ -524,7 +533,7 @@ struct Chain {
       more = 1 / (1 + std::exp(-(delta + top + std::log(total) - (K0 ? 0 : std::log(2.0)))));
     }
     *more_out = more;
-    *effect_out = (P.own == P.p) ? 1.0 : ((e0 < P.Kmax && total > 0.0) ? std::max(0.0, 1.0 - (view().bad + (P.full ? 0.0 : P.rest.bad)) / total) : 0.0);
+    *effect_out = (P.own == P.p) ? 1.0 : ((e0 < P.Kmax && total > 0.0) ? std::max(0.0, 1.0 - (view().bad + (P.full ? 0.0 : rest_v.bad)) / total) : 0.0);
     if (r.u() < more) {
       int j, q;
       draw(&j, &q);
@@ -791,7 +800,7 @@ extern "C" {
 // pq (M x p: probability that a variant has an effect, by scale), eff (posterior mean effects, z-score scale), Kh (number of effects); swaps:
 // accepted changes between chains per sweep. `keep` sweeps, then twice as many until no PIP has a standard error above tol, at most `most`; run: sweeps, largest standard error
 void* insample_run(int n, int p, const float* X, const double* z, const double* info, double N, const double* lw, int M, const double* v, int Kmax, const double* lpk, int C, const double* beta, int burn,
-              int keep, int most, double tol, int cap, int seats, uint64_t seed, double level, double least, double link, int leads, int own, double sets_link, double* pq, double* eff, double* Kh, double* swaps,
+              int keep, int most, double tol, int cap, int seats, uint64_t seed, double level, double least, double link, int leads, int own, double sets_link, int n_threads, double* pq, double* eff, double* Kh, double* swaps,
               double* run) {
   using namespace apsidal_insample;
   if (p <= 0 || M <= 0 || M > MM || Kmax < 0 || C <= 0 || N < 2.0 || cap <= 0 || seats <= 0 || own < 0 || own > p) return new Out;
@@ -799,6 +808,7 @@ void* insample_run(int n, int p, const float* X, const double* z, const double* 
   P.n = n;
   P.p = p;
   P.own = own;
+  P.n_threads = n_threads > 0 ? n_threads : 1;
   P.M = M;
   P.Kmax = std::min(Kmax, KM - 1);
   P.X = X;
@@ -810,9 +820,9 @@ void* insample_run(int n, int p, const float* X, const double* z, const double* 
   P.lpk.assign(lpk, lpk + Kmax + 1);
   vector<int> id(p);
   std::iota(id.begin(), id.end(), 0);
-  P.open(P.all, id);
   vector<Chain> c;
-  for (int i = 0; i < C; i++) c.emplace_back(P, beta[i], seed * 1000003 + i);
+  c.reserve(C);
+  for (int i = 0; i < C; i++) c.emplace_back(P, beta[i], seed * 1000003 + i, id);
   Rng r(seed * 7919 + 17);
   Out* o = new Out;
   Rows A; // of at most 2 x ROWS sweeps
@@ -827,6 +837,7 @@ void* insample_run(int n, int p, const float* X, const double* z, const double* 
     const bool on = it >= burn, store = on && kept % every == 0;
     if (cut && (it == one || it == two)) {
       P.close(act, cap, seats);
+      for (int i = 0; i < C; i++) c[i].sync_core();
       if (it == one)
         for (int i = 1; i < C; i++) {
           c[i].K = c[0].K;
@@ -836,14 +847,19 @@ void* insample_run(int n, int p, const float* X, const double* z, const double* 
           std::memcpy(c[i].C, c[0].C, sizeof c[0].C);
         }
     }
-    for (int i = 0; i < (it < one ? 1 : C); i++) {
+    const int n_run = it < one ? 1 : C;
+    [[maybe_unused]] const int nt_c = P.n_threads > 1 ? std::min(P.n_threads, n_run) : 1;
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(nt_c) schedule(static) if (nt_c > 1 && n_run > 1)
+#endif
+    for (int i = 0; i < n_run; i++) {
       Chain& x = c[i];
       if (!x.fresh()) x.K = 0, x.ll = 0, x.fresh();
       for (int k = 0; k < x.K; k++) { // every member in turn is placed anew
         if (!x.look(k)) continue;
         if (i == 0 && (on || cut)) {
           const D is = 1 / x.total;
-          for (View* V : {P.full ? &P.all : &P.core, P.full ? nullptr : &P.rest}) {
+          for (View* V : {P.full ? &x.all_v : &x.core_v, P.full ? nullptr : &x.rest_v}) {
             if (!V) continue;
             const D* T = V->T.data();
             if (!on) {

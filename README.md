@@ -6,6 +6,8 @@ APSIDAL maps likely causal genetic variants from GWAS summary statistics, multi-
 
 ![APSIDAL fine-mapping robustness, colocalization, and null calibration](figures/fig1_finemap_robustness.png)
 
+*This plate was measured on an earlier release. The limit of 12 causal variants per region that its notes mention is gone.*
+
 ## Why use APSIDAL
 
 Out-of-sample linkage disequilibrium (LD) panels, allele flips, uneven per-variant sample sizes, and polygenic backgrounds routinely cause summary-statistic fine-mappers to emit false credible sets. APSIDAL addresses these failure modes inside a single probabilistic model:
@@ -68,6 +70,7 @@ The two benchmark plates summarize APSIDAL against real `susieR` and prior basel
 - **Higher recall under panel mismatch and errors:** Recovers causal variants in 19 of 21 lipid/immune/heart GWAS loci and 16 of 17 additional disease loci, while improving recall across mismatched-ancestry, small-panel, allele-flip, and outlier stress tests.
 - **Stronger multi-signal colocalization:** Reaches 0.893 AUROC on pooled multi-signal pairs with zero false distinct-signal calls across 1,250 colocalization null pairs.
 - **Crowded exact-LD loci & cis-eQTLs:** `finemap_insample()` reaches 82% causal recall at 50 signals per region against 36% for `susieR` (`L = 50`) with zero false sets under inflated exact-LD nulls; `finemap_qtl()` improves cis-eQTL AUPRC (0.360 vs 0.326) and credible-set coverage (96% vs 91%) with zero false sets across 150 permuted and heavy-tailed nulls.
+- **Any number of signals and cohorts:** With exact LD, `finemap()` separated nearly all of 25, 35 and 60 strong signals in simulated regions, each in its own narrow credible set. With a separate panel of 2,000 people and some flipped alleles it separated most of them, though one region in ten resolved poorly. `finemap_multi_ancestry()` was checked with up to 50 cohorts.
 - **Matrix-free large-locus support & gene linking:** Accepts dense arrays, sparse CSR matrices, `FactoredLD(X)`, and `LinearOperator` inputs across regions up to 50,000 variants using exact column-contraction spanning trees (2.8x faster tree build and 3.3x lower tree memory at 50,000 variants), and pairs fine-mapped credible sets with Noisy-OR distance-and-length-balanced gene linking.
 
 ![Causal variants found, credible-set coverage, AUPRC, and runtime for finemap_qtl, finemap_insample, and Panel](figures/fig3_insample_qtl_benchmarks.png)
@@ -78,8 +81,9 @@ For summary statistics with external LD, `finemap()` fits a causal-block Bayesia
 
 ## Choosing the Right Function & Limitations
 
-- **Use `finemap(z, R)`** whenever LD comes from a separate or mismatched reference panel, when a region has at most 12 signals, or for small individual-genotype eQTL cohorts (`n <= 150`).
-- **Use `finemap_insample(z, R)`** for exact in-sample LD (especially with more than 12 signals per region), and **`finemap_qtl(X, y)`** for moderate-to-large individual-genotype cis-eQTL cohorts (`n >= 300`).
+- **Use `finemap(z, R)`** whenever LD comes from a separate or mismatched reference panel, with any number of signals or cohorts, or for small individual-genotype eQTL cohorts (`n <= 150`).
+- **Use `finemap_insample(z, R)`** for exact in-sample LD with up to 127 signals, and **`finemap_qtl(X, y)`** for moderate-to-large individual-genotype cis-eQTL cohorts (`n >= 300`).
+- **Crowded regions need large panels:** With 25 or more strong signals, a separate panel of about 2,000 people separates most of them; with 500 people most stay merged or are withheld.
 - **Known tradeoffs:** Exact reversible MCMC is slower than variational approximations on dense 50-signal regions (minutes vs seconds) in exchange for higher recall and lower false-positive rates. Strong polygenic backgrounds can still produce occasional false credible sets, especially in `finemap_insample()`, and use `fit_cohorts([Same(...)])` when exact in-sample summary statistics or LD matrices have been rounded or contain missing variants.
 
 ## Documentation, Citation & License
@@ -90,12 +94,14 @@ For summary statistics with external LD, `finemap()` fits a causal-block Bayesia
 - **Citation:** See [CITATION.cff](CITATION.cff)
 - **License:** Apache-2.0. Copyright 2026 Alexander Tarashansky, OpenEvidence.
 
+Reproduce the open benchmarks and null checks with `python3 benchmarks/reproduce.py --quick` (offline, <60 s) or `python3 benchmarks/reproduce.py --all --data-dir ./data`.
+
 ## Citation
 
 ```bibtex
-@software{tarashansky2026apsidal,
+@software{apsidal2026,
   author  = {Tarashansky, Alexander and {OpenEvidence}},
-  title   = {APSIDAL: Zero-tuning-knob, LD-mismatch-robust statistical fine-mapping, empirical-Bayes multi-trait colocalization, and variant-to-gene linking},
+  title   = {APSIDAL: Exact Multi-Signal Genetic Fine-Mapping, Colocalization, and Variant-to-Gene Linking},
   year    = {2026},
   url     = {https://github.com/openevidence/apsidal},
   note    = {Corresponding author: OpenEvidence}

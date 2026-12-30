@@ -96,10 +96,10 @@ def _bind_library(lib: ctypes.CDLL) -> ctypes.CDLL:
         _N,
         ctypes.c_uint64,
     ]
-    lib.causal_block_start.argtypes = [ctypes.POINTER(_V), _N, _N, _N]
+    lib.causal_block_start.argtypes = [ctypes.POINTER(_V), _N, _N, _N, _N]
     lib.causal_block_start.restype = None
     lib.causal_block_run.argtypes = [_V, _N, _N] + [_D] * 8
-    lib.causal_block_support.argtypes = [ctypes.POINTER(_V), _N] + [_D] * 6
+    lib.causal_block_support.argtypes = [ctypes.POINTER(_V), _N] + [_D] * 3 + [_N] + [_D] * 3 + [_N]
     lib.causal_block_evidence.argtypes = [_V, _N, _D, _D, _D, _I, _N, _D]
     lib.causal_block_state.argtypes = [_V, _N, _I, _I, _B]
     lib.causal_block_state.restype = _C
@@ -125,7 +125,7 @@ def _bind_library(lib: ctypes.CDLL) -> ctypes.CDLL:
         lib.insample_run.restype = _V
         lib.insample_run.argtypes = [
             _N, _N, _F, _D, _D, _C, _D, _N, _D, _N, _D, _N, _D,
-            _N, _N, _N, _C, _N, _N, ctypes.c_uint64, _C, _C, _C, _N, _N, _C,
+            _N, _N, _N, _C, _N, _N, ctypes.c_uint64, _C, _C, _C, _N, _N, _C, _N,
             _D, _D, _D, _D, _D,
         ]
         lib.insample_size.argtypes = [_V, _L]

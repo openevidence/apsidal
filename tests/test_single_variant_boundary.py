@@ -31,7 +31,7 @@ def test_multi_ancestry_single_variant_recovers_signal_and_stays_null_on_noise()
         [np.array([10.0]), np.array([10.0])],
         [R1, R1],
     )
-    assert res_sig.sigma2 == 1.0
+    assert 1.0 <= res_sig.sigma2 < 1.2  # sampling variance 1 and the little noise that the model allows for by default
     assert float(res_sig.pip[0]) > 0.99
     assert len(res_sig.credible_sets) == 1
     assert res_sig.credible_sets[0]["indices"] == [0]

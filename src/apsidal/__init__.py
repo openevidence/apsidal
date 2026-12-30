@@ -22,13 +22,14 @@ from ._cohorts import (
     makeup,
     measured_in,
 )
-from ._insample import Panel, finemap_insample, finemap_qtl, learn_insample_priors
+from ._insample import Panel, finemap_insample, finemap_qtl, finemap_insample_batch, finemap_qtl_batch, learn_insample_priors
+from ._io import harmonize_sumstats_ld, read_bcor, read_ld, read_plink, read_sumstats, read_vcf
 from ._link import link_genes
 from ._pbx import PbxError, PbxReader, pbx_summary, read_pbx_expression
 from ._spectral import FactoredLD, SpectralLD, check_beta_scale, clear_ld_cache, prepare_spectral_ld
 from ._types import ColocResult, FineMapResult
 
-__version__ = "0.19.0"
+__version__ = "0.20.0"
 
 __all__ = [
     "__version__",
@@ -53,6 +54,14 @@ __all__ = [
     "finemap_multi_ancestry",
     "finemap_insample",
     "finemap_qtl",
+    "finemap_insample_batch",
+    "finemap_qtl_batch",
+    "read_plink",
+    "read_bcor",
+    "read_ld",
+    "read_vcf",
+    "read_sumstats",
+    "harmonize_sumstats_ld",
     "learn_insample_priors",
     "coloc",
     "coloc_batch",

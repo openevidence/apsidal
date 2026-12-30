@@ -8,6 +8,8 @@ from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
+import scipy.sparse as sp
+from scipy.sparse.linalg import LinearOperator
 
 from ._engine import (
     Genotypes,
@@ -19,6 +21,8 @@ from ._engine import (
 from ._spectral import (
     FactoredLD,
     check_beta_scale,
+    item_arguments,
+    parallel_map_loci,
     validate_optional_n,
     validate_runtime_args,
 )
@@ -45,6 +49,39 @@ def _z_from_inputs(
     if not (np.all(np.isfinite(b)) and np.all(np.isfinite(s)) and np.all(s > 0)):
         raise ValueError("beta must be finite and se must be finite and strictly positive")
     return b / s, True
+
+
+def _observed(z: Any, beta: Any, se: Any, mask: Any = None, where: str = "") -> tuple[np.ndarray, np.ndarray, bool]:
+    """z-scores (NaN where not observed), which variants are observed, and whether z was made from beta and se.
+
+    A variant is missing where the mask is False or a value is NaN. Infinite values and standard errors that are not positive are
+    errors in the data, not missing variants, unless the mask leaves them out.
+    """
+    given = {"z": z} if z is not None else {"beta": beta, "se": se}
+    if any(v is None for v in given.values()):
+        raise ValueError(f"{where}Provide either z or both beta and se")
+    a = {k: np.asarray(v, dtype=np.float64) for k, v in given.items()}
+    for k, v in a.items():
+        if v.ndim != 1 or len(v) < 1:
+            raise ValueError(f"{where}{k} must be a non-empty 1D array, got shape {v.shape}")
+    p = len(next(iter(a.values())))
+    if any(len(v) != p for v in a.values()):
+        raise ValueError(f"{where}beta length ({len(a['beta'])}) != se length ({len(a['se'])})")
+    seen = np.ones(p, dtype=bool)
+    if mask is not None:
+        seen = np.array(mask, dtype=bool)
+        if seen.ndim != 1 or len(seen) != p:
+            raise ValueError(f"{where}mask must be 1D of length p ({p}), got shape {seen.shape}")
+    for k, v in a.items():
+        if np.any(np.isinf(v[seen])):
+            raise ValueError(f"{where}{k} must be finite (NaN marks a missing variant)")
+    if "se" in a and np.any(a["se"][seen] <= 0.0):
+        raise ValueError(f"{where}se must be finite and strictly positive")
+    for v in a.values():
+        seen = seen & ~np.isnan(v)
+    if "z" in a:
+        return np.where(seen, a["z"], np.nan), seen, False
+    return np.where(seen, a["beta"] / np.where(seen, a["se"], 1.0), np.nan), seen, True
 
 
 def _standardize_annotation_design(loci_A: list[np.ndarray]) -> tuple[list[np.ndarray], np.ndarray]:
@@ -136,6 +173,142 @@ def _fit_ard_weights(loci_X: list[np.ndarray], loci_pip: list[np.ndarray], n_fea
     return theta
 
 
+
+
+def _standardized(G: Genotypes, idx: Any = slice(None)) -> np.ndarray:
+    """Genotype columns with mean 0 and mean square 1 (0 where a variant does not vary)."""
+    X = np.asarray(G.X[:, idx], dtype=np.float64)
+    X = X - X.mean(axis=0, keepdims=True)
+    sd = np.sqrt(np.mean(X * X, axis=0))
+    return np.where(sd > 1e-12, X / np.where(sd > 1e-12, sd, 1.0), 0.0)
+
+
+def _plain_ld(R: Any) -> Any:
+    """The LD itself in the form it was given: taken out of a decomposition (SpectralLD) if it is in one, without a copy."""
+    if isinstance(R, (np.ndarray, Reference, Genotypes, FactoredLD, LinearOperator)) or sp.issparse(R):
+        return R
+    for inner in (getattr(R, "_ld_op", None), getattr(R, "R", None)):
+        if inner is not None:
+            return _plain_ld(inner)
+    return Reference(R)
+
+
+def _extract_sub_ld(R: Any, idx: list[int]) -> np.ndarray:
+    """LD among the variants idx as a dense matrix with a unit diagonal, for any accepted form of R."""
+    k, R = len(idx), _plain_ld(R)
+    if k <= 1:
+        return np.ones((k, k), dtype=np.float64)
+    if isinstance(R, np.ndarray):
+        return np.asarray(R[np.ix_(idx, idx)], dtype=np.float64)
+    if sp.issparse(R):
+        sub = np.asarray(R.tocsr()[idx][:, idx].toarray(), dtype=np.float64)
+    elif isinstance(R, Reference):
+        sub = np.asarray(R.block(np.asarray(idx)), dtype=np.float64)
+    elif isinstance(R, Genotypes):
+        Xs = _standardized(R, idx)
+        sub = Xs.T @ Xs / len(Xs)
+    elif isinstance(R, FactoredLD):
+        Xs = np.asarray(R.X[:, idx], dtype=np.float64)
+        sub = Xs.T @ Xs / len(Xs)
+    else:
+        E = np.zeros((R.shape[1], k))
+        E[idx, np.arange(k)] = 1.0
+        sub = np.asarray(R.matmat(E), dtype=np.float64)[idx]
+    sub = np.clip((sub + sub.T) / 2, -1.0, 1.0)
+    np.fill_diagonal(sub, 1.0)
+    return sub
+
+
+def _ld_times(R: Any, V: np.ndarray) -> np.ndarray:
+    """R V for the columns of V and any accepted form of R."""
+    R = _plain_ld(R)
+    if isinstance(R, np.ndarray) or sp.issparse(R):
+        return np.asarray(R @ V, dtype=np.float64)
+    if isinstance(R, LinearOperator):
+        return np.asarray(R.matmat(V), dtype=np.float64)
+    if isinstance(R, Reference):
+        return np.column_stack([R.matvec(v) for v in V.T])
+    X = _standardized(R) if isinstance(R, Genotypes) else np.asarray(R.X, dtype=np.float64)
+    return X.T @ (X @ V) / len(X)
+
+
+def _susie_ser_slots(
+    sets: list[dict[str, Any]],
+    pi_vec: np.ndarray,
+    pip: np.ndarray,
+    cohorts: list[tuple[np.ndarray, Any, np.ndarray]],
+    noise: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+    """SuSiE-compatible (alpha, mu, mu2, lbf, lbf_variable, sigma2) of the credible sets.
+
+    cohorts: (z, R, posterior mean effects) of each. A signal is judged by what the other signals leave of z: with a normal effect
+    whose variance is estimated from the lead variant, every variant has a posterior mean and variance and a log Bayes factor. Given
+    the causal variant, cohorts are independent: their log Bayes factors add up (0 where a variant is not measured), and mu and mu2
+    describe the mean of their effects. noise: variance of z beyond the signals, by cohort.
+    """
+    p, L, M = len(pip), len(sets), len(cohorts)
+    sigma2 = float(np.mean(noise))
+    mu, var, lbf_variable = (np.zeros((L, p), dtype=np.float64) for _ in range(3))
+    if L == 0:
+        return mu.copy(), mu, var, np.zeros(0, dtype=np.float64), lbf_variable, sigma2
+    alpha = np.vstack([np.asarray(s["location"], dtype=np.float64) for s in sets])
+    for (z, R, effects), s2 in zip(cohorts, noise.tolist()):
+        seen = np.isfinite(z)
+        if not seen.any():
+            continue
+        b = np.where(pip > 1e-8, effects / np.maximum(pip, 1e-8), 0.0)
+        fit = _ld_times(R, (alpha * b).T).T
+        total = np.sum(fit, axis=0)
+        for a, s in enumerate(sets):
+            left = np.where(seen, z - (total - fit[a]), 0.0)
+            lead = int(s["lead"])
+            if not seen[lead]:
+                lead = int(np.argmax(np.where(seen, alpha[a], -1.0)))
+            V = max(float(left[lead]) ** 2 - s2, 1.0)
+            shrink = V / (V + s2)
+            mu[a] += shrink * left / M
+            var[a] += np.where(seen, s2 * shrink, V) / M**2
+            lbf_variable[a] += np.where(seen, 0.5 * shrink * left * left / s2 - 0.5 * math.log1p(V / s2), 0.0)
+    lw = np.log(np.maximum(pi_vec, 1e-300)) + lbf_variable
+    top = lw.max(axis=1)
+    lbf = top + np.log(np.sum(np.exp(lw - top[:, None]), axis=1))
+    return alpha, mu, mu * mu + var, lbf, lbf_variable, sigma2
+
+
+def _coloc_bf_bf_pair(
+    lbf1: np.ndarray,
+    lbf2: np.ndarray,
+    p1: float,
+    p2: float,
+    p12: float,
+) -> tuple[float, float, float, float, float, np.ndarray]:
+    """Exact Wakefield/SuSiE coloc.bf_bf() posteriors & snp_pp_h4 for one signal pair."""
+    l1 = np.asarray(lbf1, dtype=np.float64).ravel()
+    l2 = np.asarray(lbf2, dtype=np.float64).ravel()
+    def _lse(a: np.ndarray) -> float:
+        m = float(np.max(a))
+        return m + math.log(max(float(np.sum(np.exp(a - m))), 1e-300))
+    ls1 = _lse(l1)
+    ls2 = _lse(l2)
+    l12 = l1 + l2
+    ls12 = _lse(l12)
+    tot = ls1 + ls2
+    diff = tot - ls12
+    ls_h3 = tot + math.log(max(1.0 - math.exp(-diff), 1e-300)) if diff > 1e-12 else -1e300
+    lp = np.array([
+        0.0,
+        math.log(max(p1, 1e-300)) + ls1,
+        math.log(max(p2, 1e-300)) + ls2,
+        math.log(max(p1, 1e-300)) + math.log(max(p2, 1e-300)) + ls_h3,
+        math.log(max(p12, 1e-300)) + ls12,
+    ], dtype=np.float64)
+    lp -= float(np.max(lp))
+    pp = np.exp(lp); pp /= max(float(np.sum(pp)), 1e-300)
+    w12 = np.exp(l12 - float(np.max(l12)))
+    w12 /= max(float(np.sum(w12)), 1e-300)
+    return float(pp[0]), float(pp[1]), float(pp[2]), float(pp[3]), float(pp[4]), w12
+
+
 def _engine_dict_to_result(
     raw: dict[str, Any],
     p: int,
@@ -143,6 +316,10 @@ def _engine_dict_to_result(
     *,
     coverage: float = 0.95,
     extra_diag: dict[str, Any] | None = None,
+    z_vec: np.ndarray | None = None,
+    R_obj: Any = None,
+    variant_ids: Sequence[str] | None = None,
+    cohorts: list[tuple[np.ndarray, Any, np.ndarray]] | None = None,
 ) -> FineMapResult:
     pip = np.asarray(raw["pip"], dtype=np.float64)
     sets = raw["sets"]
@@ -151,36 +328,52 @@ def _engine_dict_to_result(
     pi_vec = np.full(p, 1.0 / max(p, 1), dtype=np.float64) if prior_weights is None else (
         np.asarray(prior_weights, dtype=np.float64) / float(np.sum(prior_weights))
     )
+    vids_list = [str(x) for x in variant_ids] if variant_ids is not None else None
+    if vids_list is not None and len(vids_list) != p:
+        raise ValueError(f"variant_ids length {len(vids_list)} != p ({p})")
 
-    if L > 0:
-        alpha = np.vstack([np.asarray(s["location"], dtype=np.float64) for s in sets])
-        # Conditional per-component effect mean E[b_j | signal l at j] from exact LD-conditioned beta_mean!
-        cond_b = np.where(pip > 1e-8, beta_mean / np.maximum(pip, 1e-8), 0.0)
-        mu = np.tile(cond_b, (L, 1))
-        # Finite per-signal log Bayes factors against K-1
-        lbf = np.array([
-            math.log(min(max(float(s["mass"]), 1e-9), 1.0 - 1e-9) / max(1.0 - min(max(float(s["mass"]), 1e-9), 1.0 - 1e-9), 1e-9))
-            for s in sets
-        ], dtype=np.float64)
-        # True per-variant log Bayes factor lbf_variable[l, j] = log(alpha[l, j] / pi[j]) + lbf[l]
-        lbf_variable = np.log(np.maximum(alpha, 1e-300)) - np.log(np.maximum(pi_vec[None, :], 1e-300)) + lbf[:, None]
-    else:
-        alpha = np.zeros((0, p), dtype=np.float64)
-        mu = np.zeros((0, p), dtype=np.float64)
-        lbf = np.zeros(0, dtype=np.float64)
-        lbf_variable = np.zeros((0, p), dtype=np.float64)
+    a_val = raw["a"]
+    phi_val = raw["phi"]
+    nug_val = raw["nug"]
+    if cohorts is None:
+        cohorts = [(np.asarray(z_vec, dtype=np.float64), R_obj, beta_mean)]
+    # z has sampling variance 1; the model adds the noise that it finds at every variant (shrinkage a and variant noise nug)
+    noise = 1.0 + np.atleast_1d(np.asarray(a_val, dtype=np.float64)) + np.atleast_1d(np.asarray(nug_val, dtype=np.float64))
+    alpha, mu, mu2, lbf, lbf_variable, sigma2 = _susie_ser_slots(sets, pi_vec, pip, cohorts, noise)
 
-    credible_sets = [
-        {
-            "indices": list(s["indices"]),
-            "variants": list(s["indices"]),
-            "lead": int(s["lead"]),
+    credible_sets = []
+    for l_idx, s in enumerate(sets):
+        ixs = [int(x) for x in s["indices"]]
+        lead_j = int(s["lead"])
+        min_r = float(s["purity"])
+        mean_r = min_r
+        med_r = min_r
+        if len(ixs) <= 1:
+            min_r = mean_r = med_r = 1.0
+        elif R_obj is not None:
+            sub = _extract_sub_ld(R_obj, ixs)
+            if len(sub) > 1:
+                iu = np.triu_indices(len(ixs), k=1)
+                abs_r = np.abs(sub[iu])
+                min_r = float(np.min(abs_r))
+                mean_r = float(np.mean(abs_r))
+                med_r = float(np.median(abs_r))
+        cs_entry: dict[str, Any] = {
+            "indices": ixs,
+            "variants": ixs,
+            "lead": lead_j,
             "coverage": float(s["mass"]),
-            "purity": float(s["purity"]),
-            "size": len(s["indices"]),
+            "purity": min_r,
+            "min_abs_corr": min_r,
+            "mean_abs_corr": mean_r,
+            "median_abs_corr": med_r,
+            "cs_log10bf": float(lbf[l_idx] / math.log(10.0)),
+            "size": len(ixs),
         }
-        for s in sets
-    ]
+        if vids_list is not None:
+            cs_entry["variant_ids"] = [vids_list[j] for j in ixs]
+            cs_entry["lead_variant_id"] = vids_list[lead_j]
+        credible_sets.append(cs_entry)
 
     flip = np.asarray(raw["flip"], dtype=np.float64)
     outlier = np.asarray(raw["outlier"], dtype=np.float64)
@@ -189,15 +382,12 @@ def _engine_dict_to_result(
     n_flagged_flip = int(np.count_nonzero(flip_1d > 0.5))
     n_flagged_out = int(np.count_nonzero(out_1d > 0.5))
 
-    a_val = raw["a"]
-    phi_val = raw["phi"]
-    nug_val = raw["nug"]
-    sigma2 = 1.0
     s_mis = float(np.mean(phi_val)) if np.ndim(phi_val) else float(phi_val)
     tau2_inf = float(raw.get("background_var", 0.0))
     elbo = float(raw.get("elbo", 0.0))
     if not math.isfinite(elbo):
         elbo = 0.0
+    converged_flag = bool(raw.get("converged", True))
 
     diag: dict[str, Any] = {
         "engine": "causal_block",
@@ -227,7 +417,7 @@ def _engine_dict_to_result(
         pip=pip,
         alpha=alpha,
         mu=mu,
-        mu2=mu * mu,
+        mu2=mu2,
         lbf=lbf,
         lbf_variable=lbf_variable,
         credible_sets=credible_sets,
@@ -238,10 +428,11 @@ def _engine_dict_to_result(
         flip_prob=flip_1d,
         beta_mean=beta_mean,
         elbo=elbo,
-        converged=True,
+        converged=converged_flag,
         n_iter=int(raw.get("sweeps", 1)),
         prior_weights=pi_vec,
         diagnostics=diag,
+        variant_ids=vids_list,
     )
     res_obj._engine_raw = raw
     return res_obj
@@ -255,6 +446,8 @@ def finemap(
     beta: np.ndarray | None = None,
     se: np.ndarray | None = None,
     af: np.ndarray | None = None,
+    mask: np.ndarray | None = None,
+    variant_ids: Sequence[str] | None = None,
     coverage: float = 0.95,
     annotations: np.ndarray | None = None,
     prior_weights: np.ndarray | None = None,
@@ -266,10 +459,63 @@ def finemap(
 ) -> FineMapResult:
     """Single-cohort Bayesian fine-mapping via the unified causal-block Chow-Liu engine."""
     _, be, nt = validate_runtime_args(device, backend, n_threads)
-    z_arr, from_beta_se = _z_from_inputs(z, beta, se)
-    p = len(z_arr)
     if R is None:
         raise ValueError("Reference LD panel R is required")
+    z_raw, seen, from_beta_se = _observed(z, beta, se, mask)
+    p = len(z_raw)
+    if not np.all(seen):
+        idx_act = np.flatnonzero(seen)
+        vids_full = [str(v) for v in variant_ids] if variant_ids is not None else None
+        if len(idx_act) == 0:
+            raise ValueError("All variants are masked or non-finite; at least one observed variant is required.")
+        R_all = _plain_ld(R)
+        if isinstance(R_all, (FactoredLD, Genotypes)):
+            R_sub = type(R_all)(R_all.X[:, idx_act])
+        elif sp.issparse(R_all):
+            R_sub = R_all.tocsr()[idx_act][:, idx_act]
+        else:
+            R_sub = _extract_sub_ld(R_all, idx_act.tolist())
+        n_sub = (np.asarray(n, dtype=np.float64)[idx_act] if (n is not None and np.ndim(n) > 0) else n)
+        pw_sub = (np.asarray(prior_weights, dtype=np.float64)[idx_act] if prior_weights is not None else None)
+        ann_sub = (np.asarray(annotations, dtype=np.float64)[idx_act] if annotations is not None else None)
+        vids_sub = ([vids_full[int(i)] for i in idx_act] if vids_full is not None else None)
+        inputs = {"z": z_raw[idx_act]}
+        if from_beta_se:  # with af, their scale is checked
+            inputs = {k: np.asarray(v, dtype=np.float64)[idx_act] for k, v in (("beta", beta), ("se", se), ("af", af)) if v is not None}
+        sub_res = finemap(
+            **inputs, R=R_sub, n=n_sub, coverage=coverage, annotations=ann_sub,
+            prior_weights=pw_sub, background=background, variant_ids=vids_sub,
+            device=device, backend=be, n_threads=nt, seed=seed,
+        )
+        L_s = sub_res.alpha.shape[0]
+        pip_f = np.zeros(p, dtype=np.float64); pip_f[idx_act] = sub_res.pip
+        bm_f = np.zeros(p, dtype=np.float64); bm_f[idx_act] = sub_res.beta_mean
+        al_f = np.zeros((L_s, p), dtype=np.float64); mu_f = np.zeros((L_s, p), dtype=np.float64)
+        mu2_f = np.zeros((L_s, p), dtype=np.float64); lv_f = np.full((L_s, p), -1e300, dtype=np.float64)
+        if L_s > 0:
+            al_f[:, idx_act] = sub_res.alpha; mu_f[:, idx_act] = sub_res.mu
+            mu2_f[:, idx_act] = sub_res.mu2; lv_f[:, idx_act] = sub_res.lbf_variable
+        out_f = np.zeros(p, dtype=np.float64); out_f[idx_act] = sub_res.outlier_prob
+        flp_f = np.zeros(p, dtype=np.float64); flp_f[idx_act] = sub_res.flip_prob
+        pw_f = np.zeros(p, dtype=np.float64); pw_f[idx_act] = sub_res.prior_weights
+        cs_f = []
+        for cs in sub_res.credible_sets:
+            new_ix = [int(idx_act[j]) for j in cs["indices"]]
+            new_ld = int(idx_act[cs["lead"]])
+            cs_copy = dict(cs, indices=new_ix, variants=new_ix, lead=new_ld)
+            if vids_full is not None:
+                cs_copy["variant_ids"] = [vids_full[j] for j in new_ix]
+                cs_copy["lead_variant_id"] = vids_full[new_ld]
+            cs_f.append(cs_copy)
+        return FineMapResult(
+            pip=pip_f, alpha=al_f, mu=mu_f, mu2=mu2_f, lbf=sub_res.lbf.copy(), lbf_variable=lv_f,
+            credible_sets=cs_f, prior_weights=pw_f, beta_mean=bm_f, sigma2=sub_res.sigma2,
+            s_mismatch=sub_res.s_mismatch, tau2_inf=sub_res.tau2_inf, outlier_prob=out_f,
+            flip_prob=flp_f, elbo=sub_res.elbo, converged=sub_res.converged, n_iter=sub_res.n_iter,
+            diagnostics={**sub_res.diagnostics, "n_masked": int(p - len(idx_act))},
+            variant_ids=vids_full,
+        )
+    z_arr = z_raw
     n_val = validate_optional_n(n, "n", p=p, allow_vector=True) if n is not None else None
     scale_info = None
     if from_beta_se and af is not None and n_val is not None:
@@ -306,7 +552,10 @@ def finemap(
         extra["n"] = float(n_val)
     if scale_info is not None:
         extra["beta_scale_check"] = scale_info
-    return _engine_dict_to_result(raw, p, pw, coverage=float(coverage), extra_diag=extra)
+    return _engine_dict_to_result(raw, p, pw, coverage=float(coverage), extra_diag=extra, z_vec=z_arr, R_obj=R, variant_ids=variant_ids)
+
+
+_LOCUS_FIELDS = ("z", "R", "n", "beta", "se", "af", "mask", "variant_ids", "coverage", "annotations", "prior_weights", "background", "seed")
 
 
 def finemap_batch(
@@ -318,7 +567,11 @@ def finemap_batch(
     n_threads: int | None = None,
     seed: int = 1,
 ) -> dict[str, Any]:
-    """Batch fine-mapping across multiple loci with empirical-Bayes ARD functional annotation prior learning."""
+    """finemap() for many loci, with annotation weights learned across them.
+
+    A locus is (z, R), (z, R, n) or a dict of arguments of finemap(): z or beta and se, R, n, af, mask, variant_ids, annotations,
+    prior_weights, background, coverage, seed. Each result equals that of finemap() with these arguments.
+    """
     _, be, nt = validate_runtime_args(device, backend, n_threads)
     n_loci = len(loci)
     if n_loci == 0:
@@ -329,53 +582,49 @@ def finemap_batch(
             "diagnostics": {"n_loci": 0, "em_iters": 0},
         }
 
-    has_ann = all("annotations" in item and item["annotations"] is not None for item in loci)
-    results: list[FineMapResult] = []
-    loci_A: list[np.ndarray] = []
-    loci_z: list[np.ndarray] = []
-    loci_R: list[Any] = []
-    loci_n: list[Any] = []
-
+    args: list[dict[str, Any]] = []
     for idx_l, item in enumerate(loci):
-        if not isinstance(item, dict) or "R" not in item:
-            raise ValueError(f"loci[{idx_l}] must be a dict containing 'R' and 'z' (or 'beta'/'se')")
-        z_l, _ = _z_from_inputs(item.get("z"), item.get("beta"), item.get("se"))
-        R_l = item["R"]
-        n_l = item.get("n")
-        loci_z.append(z_l)
-        loci_R.append(R_l)
-        loci_n.append(n_l)
-        if has_ann:
-            A_l = np.asarray(item["annotations"], dtype=np.float64)
-            if A_l.ndim == 1:
-                A_l = A_l[:, None]
-            loci_A.append(A_l)
-        results.append(
-            finemap(z_l, R_l, n=n_l, coverage=float(coverage), device=device, backend=be, n_threads=nt, seed=int(seed))
-        )
+        if isinstance(item, (tuple, list)) and len(item) >= 2:
+            item = dict(zip(("z", "R", "n"), item))
+        if not isinstance(item, dict) or item.get("R") is None:
+            raise ValueError(f"loci[{idx_l}] must be a (z, R) tuple or dict containing 'R' and 'z' (or 'beta'/'se')")
+        args.append({"coverage": float(coverage), "seed": int(seed), **item_arguments(item, _LOCUS_FIELDS, f"loci[{idx_l}]")})
+
+    def _run_one_locus(kw: dict[str, Any]) -> FineMapResult:
+        return finemap(**kw, device=device, backend=be, n_threads=1)
+
+    # With annotations for every locus their weights are learned from all loci together, otherwise from each locus that has some.
+    # Weights that a locus brings along are kept, as in finemap()
+    together = all("annotations" in kw for kw in args)
+    A_list = [kw.pop("annotations") for kw in args] if together else []
+    results = parallel_map_loci(_run_one_locus, args, nt)
 
     theta: np.ndarray | None = None
     em_iters = 0
-    if has_ann:
+    if together:
+        seen = [_observed(kw.get("z"), kw.get("beta"), kw.get("se"), kw.get("mask"))[1] for kw in args]
+        loci_A = []
+        for A, ok in zip(A_list, seen):
+            A_l = np.asarray(A, dtype=np.float64)
+            A_l = A_l[:, None] if A_l.ndim == 1 else A_l
+            if A_l.ndim != 2 or len(A_l) != len(ok):
+                raise ValueError(f"annotations must have shape ({len(ok)}, m), got {A_l.shape}")
+            loci_A.append(A_l[ok])
         n_feat = loci_A[0].shape[1]
         loci_X, _ = _standardize_annotation_design(loci_A)
         for em_it in range(2):
             em_iters = em_it + 1
-            theta_new = _fit_ard_weights(loci_X, [r.pip for r in results], n_feat)
+            theta_new = _fit_ard_weights(loci_X, [r.pip[ok] for r, ok in zip(results, seen)], n_feat)
             if theta is not None and float(np.max(np.abs(theta_new - theta))) < 1e-3:
                 theta = theta_new
                 break
             theta = theta_new
-            new_res = []
-            for z_l, R_l, n_l, X_l in zip(loci_z, loci_R, loci_n, loci_X):
-                pw_l = _annotations_prior_weights(X_l, len(z_l), theta=theta)
-                new_res.append(
-                    finemap(
-                        z_l, R_l, n=n_l, coverage=float(coverage), prior_weights=pw_l,
-                        device=device, backend=be, n_threads=nt, seed=int(seed),
-                    )
-                )
-            results = new_res
+            em_args = []
+            for kw, X_l, ok in zip(args, loci_X, seen):
+                pw = np.zeros(len(ok), dtype=np.float64)
+                pw[ok] = _annotations_prior_weights(X_l, int(ok.sum()), theta=theta)
+                em_args.append({"prior_weights": pw, **kw})
+            results = parallel_map_loci(_run_one_locus, em_args, nt)
 
     ann_out = None if theta is None else theta.tolist()
     return {
@@ -387,8 +636,8 @@ def finemap_batch(
 
 
 def finemap_multi_ancestry(
-    z_list: list[np.ndarray],
-    R_list: list[Any],
+    z_list: list[np.ndarray] | None = None,
+    R_list: list[Any] | None = None,
     *,
     beta_list: list[np.ndarray] | None = None,
     se_list: list[np.ndarray] | None = None,
@@ -396,6 +645,7 @@ def finemap_multi_ancestry(
     n_list: list[float | np.ndarray | None] | None = None,
     info_list: Sequence[np.ndarray] | None = None,
     masks: list[np.ndarray] | None = None,
+    variant_ids: Sequence[str] | None = None,
     coverage: float = 0.95,
     prior_weights: np.ndarray | None = None,
     background: float | list[float | None] | None = None,
@@ -404,15 +654,23 @@ def finemap_multi_ancestry(
     n_threads: int | None = None,
     seed: int = 1,
 ) -> FineMapResult:
-    """Multi-ancestry joint Bayesian fine-mapping via the unified causal-block engine (up to 16 cohorts)."""
+    """Multi-ancestry joint Bayesian fine-mapping via the unified causal-block engine (any number of cohorts, tissues or cell types)."""
     _, be, nt = validate_runtime_args(device, backend, n_threads)
     if z_list is None and beta_list is not None and se_list is not None:
-        z_list = [_z_from_inputs(None, b, s)[0] for b, s in zip(beta_list, se_list)]
+        if len(beta_list) != len(se_list):
+            raise ValueError("beta_list and se_list must have equal length")
+        if masks is not None and len(masks) != len(beta_list):
+            raise ValueError("masks length mismatch: masks length must match beta_list length")
+        z_list = []
+        for idx_m, (b_raw, s_raw) in enumerate(zip(beta_list, se_list)):
+            mk_m = None if masks is None else np.asarray(masks[idx_m], dtype=bool)
+            zm, ok_bs, _ = _observed(None, b_raw, s_raw, mk_m, where=f"beta_list[{idx_m}]/se_list[{idx_m}]: ")
+            if mk_m is not None and not np.all(ok_bs[mk_m]):
+                raise ValueError(f"beta_list[{idx_m}]/se_list[{idx_m}] has non-finite values at unmasked positions")
+            z_list.append(zm)
     if not z_list or not R_list or len(z_list) != len(R_list):
         raise ValueError("z_list and R_list must be non-empty lists of equal length")
     M = len(z_list)
-    if M > 16:
-        raise ValueError(f"At most 16 cohorts are supported per locus; received {M}.")
     if masks is not None and len(masks) != M:
         raise ValueError("masks length mismatch: masks length must match z_list length")
     if n_list is not None:
@@ -434,6 +692,8 @@ def finemap_multi_ancestry(
         zm = np.asarray(z_list[m], dtype=np.float64).copy()
         if zm.ndim != 1 or len(zm) != p:
             raise ValueError(f"z_list[{m}] must be 1D of length {p}")
+        if masks is None and np.any(np.isinf(zm)):
+            raise ValueError(f"z_list[{m}] must be finite (NaN marks a missing variant)")
         if masks is not None:
             mk = np.asarray(masks[m], dtype=bool)
             if mk.ndim != 1 or len(mk) != p:
@@ -446,7 +706,16 @@ def finemap_multi_ancestry(
             obs_any |= np.isfinite(zm)
         Z_proc.append(zm)
         if n_list is not None and n_list[m] is not None:
-            N_proc.append(validate_optional_n(n_list[m], f"n_list[{m}]", p=p, allow_vector=True))
+            nm_raw = n_list[m]
+            if np.ndim(nm_raw) > 0:
+                nm_arr = np.asarray(nm_raw, dtype=np.float64).copy()
+                obs_m = np.isfinite(zm)
+                if np.any(~obs_m) and np.any(obs_m):
+                    fin_n = nm_arr[obs_m & np.isfinite(nm_arr) & (nm_arr > 0.0)]
+                    fill_n = float(np.median(fin_n)) if len(fin_n) else 1.0
+                    nm_arr[~obs_m] = fill_n
+                nm_raw = nm_arr
+            N_proc.append(validate_optional_n(nm_raw, f"n_list[{m}]", p=p, allow_vector=True))
         else:
             N_proc.append(None)
 
@@ -615,6 +884,10 @@ def finemap_multi_ancestry(
     return _engine_dict_to_result(
         raw, p, pw, coverage=float(coverage),
         extra_diag={"n_ancestries": M, "sigma2_per_ancestry": [1.0] * M, "per_variant_n": bool(is_vec_n)},
+        variant_ids=variant_ids,
+        cohorts=[
+            (Z_proc[i], R_clean_list[i], raw["beta_by_data"][i] if "beta_by_data" in raw else raw["beta_mean"]) for i in active_c
+        ],  # no R_obj: purity stays the best of all panels, whatever the order of the cohorts
     )
 
 
@@ -753,11 +1026,124 @@ def pbx_to_eqtl_z(
     return np.asarray(z_eqtl, dtype=np.float64), int(n), ex
 
 
-def coloc(
-    z1: np.ndarray,
-    z2: np.ndarray | str | os.PathLike[str] | PbxReader,
-    R: Any,
+def _coloc_with_raw(
+    z1: np.ndarray | None = None,
+    z2: np.ndarray | str | os.PathLike[str] | PbxReader | None = None,
+    R: Any = None,
     *,
+    beta1: np.ndarray | None = None,
+    se1: np.ndarray | None = None,
+    beta2: np.ndarray | None = None,
+    se2: np.ndarray | None = None,
+    variant_ids: Sequence[str] | None = None,
+    R2: Any = None,
+    n1: float | np.ndarray | None = None,
+    n2: float | np.ndarray | None = None,
+    X2: np.ndarray | None = None,
+    gene2: str | None = None,
+    donor_col2: str | None = None,
+    sample_ids2: list[str] | tuple[str, ...] | np.ndarray | None = None,
+    donors2: list[str] | tuple[str, ...] | np.ndarray | None = None,
+    cell_type_col2: str | None = None,
+    cell_type2: str | None = None,
+    cell_mask2: Any = None,
+    covariates2: np.ndarray | None = None,
+    covariate_cols2: list[str] | tuple[str, ...] | None = None,
+    aggregate2: str = "log1p_cpm",
+    rank_int2: bool = False,
+    fit1: FineMapResult | None = None,
+    fit2: FineMapResult | None = None,
+    rho_overlap: float | None = None,
+    p1_per_snp: float | None = None,
+    p12_frac: float | None = None,
+    share: float | None = None,
+    device: str | None = None,
+    backend: str | None = None,
+    n_threads: int | None = None,
+    seed: int = 1,
+) -> tuple[ColocResult, dict[str, Any]]:
+    """coloc() and the raw result of the engine, from which coloc_batch() learns the priors"""
+    _, be, nt = validate_runtime_args(device, backend, n_threads)
+    z1_a, _ = _z_from_inputs(z1, beta1, se1)
+    pbx_meta2: dict[str, Any] | None = None
+    if is_pbx_source(z2):
+        if X2 is None or gene2 is None:
+            raise ValueError("X2 and gene2 must be provided when z2 is a .pbx source")
+        z2_a, n2_pbx, ex2 = pbx_to_eqtl_z(
+            X2, z2, gene=gene2, donor_col=donor_col2, sample_ids=sample_ids2 if sample_ids2 is not None else donors2,
+            cell_type_col=cell_type_col2, cell_type=cell_type2, cell_mask=cell_mask2,
+            covariates=covariates2, covariate_cols=covariate_cols2,
+            aggregate=aggregate2, rank_int=rank_int2,
+        )
+        pbx_meta2 = {"gene_name": ex2["gene_name"], "gene_id": ex2["gene_id"], "n_samples": int(n2_pbx)}
+        if R2 is None and "R_eqtl" in ex2:
+            R2 = ex2["R_eqtl"]
+        if n2 is None:
+            n2 = float(n2_pbx)
+    else:
+        z2_a, _ = _z_from_inputs(z2, beta2, se2)
+    p = len(z1_a)
+    n1_v = validate_optional_n(n1, "n1", p=p, allow_vector=True) if n1 is not None else None
+    n2_v = validate_optional_n(n2, "n2", p=p, allow_vector=True) if n2 is not None else None
+    eff_share = 0.1
+    if share is not None:
+        eff_share = float(share)
+    elif p12_frac is not None:
+        eff_share = float(p12_frac)
+    if not (0.0 < eff_share < 1.0):
+        raise ValueError(f"share/p12_frac must be in (0, 1), got {eff_share}")
+
+    raw1 = getattr(fit1, "_engine_raw", None) if fit1 is not None else None
+    raw2 = getattr(fit2, "_engine_raw", None) if fit2 is not None else None
+    raw = colocalize_engine(
+        z1_a, z2_a, R, R2=R2, n1=n1_v, n2=n2_v,
+        share=eff_share, p1_per_snp=p1_per_snp, rho_overlap=rho_overlap,
+        fit1_raw=raw1, fit2_raw=raw2,
+        seed=int(seed), backend=be, n_threads=nt,
+    )
+    res_c = _coloc_result_from_raw(raw)
+    if variant_ids is not None:
+        vids_c = [str(x) for x in variant_ids]
+        if len(vids_c) != p:
+            raise ValueError(f"variant_ids length {len(vids_c)} != p ({p})")
+        res_c.variant_ids = vids_c
+    f1_raw = raw.get("fit1")
+    f2_raw = raw.get("fit2")
+    if f1_raw is not None and f2_raw is not None:
+        r_f1 = _engine_dict_to_result(f1_raw, p, None, z_vec=z1_a, R_obj=R, variant_ids=res_c.variant_ids)
+        r_f2 = _engine_dict_to_result(f2_raw, p, None, z_vec=z2_a, R_obj=(R2 if R2 is not None else R), variant_ids=res_c.variant_ids)
+        p1_s = float(p1_per_snp) if p1_per_snp is not None else 1e-4
+        p12_s = p1_s * eff_share
+        sig_pairs: list[dict[str, Any]] = []
+        for i1, cs1 in enumerate(r_f1.credible_sets):
+            for i2, cs2 in enumerate(r_f2.credible_sets):
+                h0, h1, h2, h3, h4, sp_h4 = _coloc_bf_bf_pair(r_f1.lbf_variable[i1], r_f2.lbf_variable[i2], p1_s, p1_s, p12_s)
+                entry_sp: dict[str, Any] = {
+                    "cs1": i1 + 1, "cs2": i2 + 1,
+                    "lead1": int(cs1["lead"]), "lead2": int(cs2["lead"]),
+                    "pp_h0": h0, "pp_h1": h1, "pp_h2": h2, "pp_h3": h3, "pp_h4": h4,
+                    "snp_pp_h4": sp_h4,
+                }
+                if res_c.variant_ids is not None:
+                    entry_sp["lead1_variant_id"] = res_c.variant_ids[int(cs1["lead"])]
+                    entry_sp["lead2_variant_id"] = res_c.variant_ids[int(cs2["lead"])]
+                sig_pairs.append(entry_sp)
+        res_c.signal_pairs = sig_pairs
+    if pbx_meta2 is not None:
+        res_c.diagnostics["pbx"] = pbx_meta2
+    return res_c, raw
+
+
+def coloc(
+    z1: np.ndarray | None = None,
+    z2: np.ndarray | str | os.PathLike[str] | PbxReader | None = None,
+    R: Any = None,
+    *,
+    beta1: np.ndarray | None = None,
+    se1: np.ndarray | None = None,
+    beta2: np.ndarray | None = None,
+    se2: np.ndarray | None = None,
+    variant_ids: Sequence[str] | None = None,
     R2: Any = None,
     n1: float | np.ndarray | None = None,
     n2: float | np.ndarray | None = None,
@@ -785,48 +1171,22 @@ def coloc(
     seed: int = 1,
 ) -> ColocResult:
     """First-principles O(p) joint bivariate Bayesian colocalization."""
-    _, be, nt = validate_runtime_args(device, backend, n_threads)
-    z1_a = np.asarray(z1, dtype=np.float64)
-    pbx_meta2: dict[str, Any] | None = None
-    if is_pbx_source(z2):
-        if X2 is None or gene2 is None:
-            raise ValueError("X2 and gene2 must be provided when z2 is a .pbx source")
-        z2_a, n2_pbx, ex2 = pbx_to_eqtl_z(
-            X2, z2, gene=gene2, donor_col=donor_col2, sample_ids=sample_ids2 if sample_ids2 is not None else donors2,
-            cell_type_col=cell_type_col2, cell_type=cell_type2, cell_mask=cell_mask2,
-            covariates=covariates2, covariate_cols=covariate_cols2,
-            aggregate=aggregate2, rank_int=rank_int2,
-        )
-        pbx_meta2 = {"gene_name": ex2["gene_name"], "gene_id": ex2["gene_id"], "n_samples": int(n2_pbx)}
-        if R2 is None and "R_eqtl" in ex2:
-            R2 = ex2["R_eqtl"]
-        if n2 is None:
-            n2 = float(n2_pbx)
-    else:
-        z2_a = np.asarray(z2, dtype=np.float64)
-    p = len(z1_a)
-    n1_v = validate_optional_n(n1, "n1", p=p, allow_vector=True) if n1 is not None else None
-    n2_v = validate_optional_n(n2, "n2", p=p, allow_vector=True) if n2 is not None else None
-    eff_share = 0.1
-    if share is not None:
-        eff_share = float(share)
-    elif p12_frac is not None:
-        eff_share = float(p12_frac)
-    if not (0.0 < eff_share < 1.0):
-        raise ValueError(f"share/p12_frac must be in (0, 1), got {eff_share}")
+    return _coloc_with_raw(
+        z1=z1, z2=z2, R=R, beta1=beta1, se1=se1, beta2=beta2,
+        se2=se2, variant_ids=variant_ids, R2=R2, n1=n1, n2=n2, X2=X2,
+        gene2=gene2, donor_col2=donor_col2, sample_ids2=sample_ids2, donors2=donors2, cell_type_col2=cell_type_col2, cell_type2=cell_type2,
+        cell_mask2=cell_mask2, covariates2=covariates2, covariate_cols2=covariate_cols2, aggregate2=aggregate2, rank_int2=rank_int2, fit1=fit1,
+        fit2=fit2, rho_overlap=rho_overlap, p1_per_snp=p1_per_snp, p12_frac=p12_frac, share=share, device=device,
+        backend=backend, n_threads=n_threads, seed=seed,
+    )[0]
 
-    raw1 = getattr(fit1, "_engine_raw", None) if fit1 is not None else None
-    raw2 = getattr(fit2, "_engine_raw", None) if fit2 is not None else None
-    raw = colocalize_engine(
-        z1_a, z2_a, R, R2=R2, n1=n1_v, n2=n2_v,
-        share=eff_share, p1_per_snp=p1_per_snp, rho_overlap=rho_overlap,
-        fit1_raw=raw1, fit2_raw=raw2,
-        seed=int(seed), backend=be, n_threads=nt,
-    )
-    res_c = _coloc_result_from_raw(raw)
-    if pbx_meta2 is not None:
-        res_c.diagnostics["pbx"] = pbx_meta2
-    return res_c
+
+_PAIR_FIELDS = (
+    "z1", "z2", "R", "beta1", "se1", "beta2", "se2", "variant_ids",
+    "R2", "n1", "n2", "X2", "gene2", "donor_col2", "sample_ids2", "donors2",
+    "cell_type_col2", "cell_type2", "cell_mask2", "covariates2", "covariate_cols2", "aggregate2", "rank_int2", "fit1",
+    "fit2", "rho_overlap", "p1_per_snp", "p12_frac", "share", "seed",
+)
 
 
 def coloc_batch(
@@ -837,7 +1197,11 @@ def coloc_batch(
     n_threads: int | None = None,
     seed: int = 1,
 ) -> dict[str, Any]:
-    """Batch empirical-Bayes colocalization learning (p0..p4) via real multi-iteration EM over pair lbf5 vectors."""
+    """coloc() for many pairs of traits, with the priors p0 to p4 learned across them (EM over the Bayes factors of the pairs).
+
+    A pair is (z1, z2, R), (z1, z2, R, R2) or a dict of arguments of coloc(). Bayes factors, variant_ids and signal_pairs are those of
+    coloc() with these arguments; pp_h0 to pp_h4 use the learned priors.
+    """
     _, be, nt = validate_runtime_args(device, backend, n_threads)
     n_pairs = len(pairs)
     if n_pairs == 0:
@@ -847,25 +1211,17 @@ def coloc_batch(
             "diagnostics": {"n_pairs": 0, "em_iters": 0, "converged": True},
         }
 
-    raw_list: list[dict[str, Any]] = []
-    lbf5_mat = np.zeros((n_pairs, 5), dtype=np.float64)
+    args: list[dict[str, Any]] = []
     for idx_p, item in enumerate(pairs):
-        if not isinstance(item, dict) or "z1" not in item or "z2" not in item or "R" not in item:
-            raise ValueError(f"pairs[{idx_p}] must be a dict containing 'z1', 'z2', and 'R'")
-        z1_a = np.asarray(item["z1"], dtype=np.float64)
-        z2_a = np.asarray(item["z2"], dtype=np.float64)
-        p = len(z1_a)
-        n1_v = validate_optional_n(item["n1"], "n1", p=p, allow_vector=True) if item.get("n1") is not None else None
-        n2_v = validate_optional_n(item["n2"], "n2", p=p, allow_vector=True) if item.get("n2") is not None else None
-        raw = colocalize_engine(
-            z1_a, z2_a, item["R"], R2=item.get("R2"), n1=n1_v, n2=n2_v,
-            rho_overlap=item.get("rho_overlap"),
-            p1_per_snp=item.get("p1_per_snp"),
-            share=float(item.get("share", item.get("p12_frac", 0.1))),
-            seed=int(seed), backend=be, n_threads=nt,
-        )
-        raw_list.append(raw)
-        lbf5_mat[idx_p] = raw["lbf5"]
+        if isinstance(item, (tuple, list)) and len(item) >= 3:
+            item = dict(zip(("z1", "z2", "R", "R2"), item))
+        if not isinstance(item, dict) or item.get("R") is None:
+            raise ValueError(f"pairs[{idx_p}] must be a (z1, z2, R) tuple or dict containing 'R', 'z1' (or 'beta1'/'se1') and 'z2' (or 'beta2'/'se2')")
+        args.append({"seed": int(seed), **item_arguments(item, _PAIR_FIELDS, f"pairs[{idx_p}]")})
+
+    done = parallel_map_loci(lambda kw: _coloc_with_raw(**kw, device=device, backend=be, n_threads=1), args, nt)
+    raw_list = [raw for _, raw in done]
+    lbf5_mat = np.array([raw["lbf5"] for raw in raw_list], dtype=np.float64)
 
     # Real multi-iteration empirical-Bayes EM over per-signal-pair (p0, p1, p2, p3, p4):
     # Each locus with K1*K2 signal pairs contributes n_pairs_i distinct pairs under H3 and (n_pairs_i - 1) distinct + 1 shared under H4
@@ -904,7 +1260,12 @@ def coloc_batch(
         ll_prev = ll
 
     learned = {f"p{k}": float(pi[k]) for k in range(5)}
-    results = [_coloc_result_from_raw(raw, priors_override=learned) for raw in raw_list]
+    results = []
+    for alone, raw in done:  # the pair as coloc() gives it, with the probabilities under the learned priors
+        res = _coloc_result_from_raw(raw, priors_override=learned)
+        res.variant_ids, res.signal_pairs = alone.variant_ids, alone.signal_pairs
+        res.diagnostics = {**alone.diagnostics, **res.diagnostics}
+        results.append(res)
     return {
         "results": results,
         "learned_priors": learned,

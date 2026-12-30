@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.20.0] - 2026-12-30
+
+### Added
+- **No limit on causal signals in `finemap()`, `finemap_multi_ancestry()` and `coloc()`:** earlier versions stopped at 12. The number of signals now follows from the prior and the data. Workspaces grow with the signals in place, the warm-up is at least four sweeps long per signal, and credible sets are gathered around twice as many places as any sweep has signals. On simulated regions with exact LD, 25 signals in 400 variants and 35 in 1,200 were resolved almost completely in narrow sets (every pair at |r| >= 0.5), where version 0.19.0 resolved 0 to 7. With a separate panel of 2,000 people and 1% flipped alleles, most signals are resolved; one of ten 35-signal regions still resolved only 6. With panels of about 500 people, most signals in such regions stay merged in wide sets or are withheld.
+- **No limit on cohorts in `finemap_multi_ancestry()`:** earlier versions stopped at 16. Checked with 17, 24 and 50 cohorts; the order of the cohorts does not change the result.
+- **Readers, exporters and batch functions:** PLINK, LDstore `.bcor`, VCF and summary-statistic readers with allele harmonization, FinnGen and Open Targets exports, `finemap_qtl_batch()`, `finemap_insample_batch()`, missing-value handling, and commands for every main function.
+- **`benchmarks/reproduce.py`:** open benchmarks and null checks in one command.
+
+### Changed
+- `lbf`, `lbf_variable`, `mu` and `mu2` of `finemap()` and `finemap_multi_ancestry()` are now computed from the data, so they can be passed to `coloc.bf_bf()` and `coloc.susie()`; earlier versions filled them with placeholders. With several cohorts the log Bayes factors of the cohorts add up. `sigma2` is the fitted noise variance of the z-scores (earlier always 1).
+- `n_threads` caps the OpenMP threads of every native call and the workers of every batch function, whose BLAS (OpenBLAS, MKL or BLIS, on Linux and macOS) runs with one thread per worker. It is also held to `OMP_THREAD_LIMIT`. Items of a batch accept the arguments of the single function, such as `mask`, `variant_ids` and `seed`; unknown fields give a warning.
+- `finemap()` and `finemap_multi_ancestry()` treat NaN as a missing variant. Infinite values and standard errors that are not positive remain errors.
+- Regions in which the sampler never reaches more than 10 signals give bit-identical results to 0.19.0 with the native engine.
+
 ## [0.19.0] - 2026-12-29
 
 ### Added

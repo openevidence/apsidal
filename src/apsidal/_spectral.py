@@ -1,6 +1,7 @@
 """Cached spectral decomposition, matrix-free LD operators, and input validation utilities."""
 from __future__ import annotations
 
+import ctypes
 import hashlib
 from functools import cached_property, lru_cache
 import math
@@ -719,6 +720,9 @@ def validate_runtime_args(
         if isinstance(n_threads, bool) or not isinstance(n_threads, (int, np.integer)) or int(n_threads) < 1:
             raise ValueError(f"n_threads must be a positive integer or None; got {n_threads!r}")
         nt = int(n_threads)
+    limit = os.environ.get("OMP_THREAD_LIMIT", "").strip()  # set by batch systems and containers
+    if limit.isdecimal() and int(limit) > 0:
+        nt = min(nt, int(limit))
     return device, be, nt
 
 
@@ -4182,3 +4186,126 @@ def check_beta_scale(
         "err_per_allele": err_pa,
         "max_distortion_factor": max_dist,
     }
+
+
+_BLAS_THREADS = (  # (setter, getter) under the names that the builds of OpenBLAS, MKL and BLIS export
+    ("openblas_set_num_threads", "openblas_get_num_threads"),
+    ("openblas_set_num_threads64_", "openblas_get_num_threads64_"),
+    ("scipy_openblas_set_num_threads", "scipy_openblas_get_num_threads"),
+    ("scipy_openblas_set_num_threads64_", "scipy_openblas_get_num_threads64_"),
+    ("MKL_Set_Num_Threads", "MKL_Get_Max_Threads"),
+    ("bli_thread_set_num_threads", "bli_thread_get_num_threads"),
+)
+
+
+def _loaded_libraries() -> list[str]:
+    """Paths of the shared libraries in this process (Linux and macOS). NumPy and SciPy each bring a BLAS of their own."""
+    if sys.platform.startswith("linux"):
+        with open("/proc/self/maps", encoding="utf-8", errors="replace") as fh:
+            paths = {ln.split(None, 5)[5].strip() for ln in fh if ln.count("/")}
+        return sorted(p for p in paths if ".so" in p)
+    if sys.platform == "darwin":
+        me = ctypes.CDLL(None)
+        me._dyld_get_image_name.restype = ctypes.c_char_p
+        return [os.fsdecode(me._dyld_get_image_name(i)) for i in range(me._dyld_image_count())]
+    return []
+
+
+def _blas_controls() -> list[tuple[Any, Any]]:
+    """(set, get) number of threads, for every BLAS that is loaded"""
+    out = []
+    for path in _loaded_libraries():
+        if not any(k in os.path.basename(path).lower() for k in ("blas", "mkl_rt", "blis")):
+            continue
+        try:
+            lib = ctypes.CDLL(path, mode=os.RTLD_NOLOAD | os.RTLD_LAZY)
+        except OSError:
+            continue
+        for put, get in _BLAS_THREADS:
+            if hasattr(lib, put) and hasattr(lib, get):
+                f_put, f_get = getattr(lib, put), getattr(lib, get)
+                f_put.argtypes, f_put.restype, f_get.argtypes, f_get.restype = [ctypes.c_int], None, [], ctypes.c_int
+                out.append((f_put, f_get))
+                break
+    return out
+
+
+class _OneBlasThread:
+    """While a batch runs, BLAS uses one thread per worker. The first batch in sets it, the last one out restores what was there."""
+
+    lock = threading.Lock()
+    inside = 0
+    before: list[tuple[Any, int]] = []
+
+    def __enter__(self) -> None:
+        cls = _OneBlasThread
+        with cls.lock:
+            if cls.inside == 0:
+                cls.before = [(put, int(get())) for put, get in _blas_controls()]
+                for put, n in cls.before:
+                    if n != 1:
+                        put(1)
+            cls.inside += 1
+
+    def __exit__(self, *exc: Any) -> None:
+        cls = _OneBlasThread
+        with cls.lock:
+            cls.inside -= 1
+            if cls.inside == 0:
+                for put, n in cls.before:
+                    if n != 1:
+                        put(n)
+
+
+def parallel_map_loci(fn: Any, items: list[Any], n_threads: int | None) -> list[Any]:
+    """fn of every item, in order, by at most n_threads threads with one BLAS thread each: the results do not depend on n_threads.
+
+    The native code runs without the lock of the interpreter, so threads are enough. No item is run twice. If items fail, the error of
+    the first of them is raised, as without threads, and no further item is started.
+    """
+    items = list(items)
+    workers = min(max(int(n_threads or 1), 1), len(items))
+    out: list[Any] = [None] * len(items)
+    failed: list[tuple[int, BaseException]] = []
+    turn, lock = iter(range(len(items))), threading.Lock()
+
+    def work() -> None:
+        while True:
+            with lock:
+                i = next(turn, None)
+            if i is None or any(k < i for k, _ in failed):
+                return
+            try:
+                out[i] = fn(items[i])
+            except BaseException as err:
+                failed.append((i, err))
+                return
+
+    with _OneBlasThread():
+        if workers <= 1:
+            return [fn(x) for x in items]
+        threads = [threading.Thread(target=work, daemon=True) for _ in range(workers)]
+        try:
+            for t in threads:
+                t.start()
+        except RuntimeError:  # no more threads to be had: those that run do the work
+            if threads[0].ident is None:
+                raise
+        try:
+            for t in threads:
+                if t.ident is not None:
+                    t.join()
+        except BaseException as err:  # an interrupt: let the workers stop after the item they are at
+            failed.append((-1, err))
+            raise
+    if failed:
+        raise min(failed, key=lambda e: e[0])[1]
+    return out
+
+
+def item_arguments(item: dict[str, Any], accepted: tuple[str, ...], where: str) -> dict[str, Any]:
+    """The arguments that one item of a batch brings along (None: not given). A field that nothing reads is reported, not dropped in silence."""
+    unknown = sorted(str(k) for k in item if k not in accepted)
+    if unknown:
+        warnings.warn(f"{where}: ignored unknown field(s) {', '.join(unknown)}", UserWarning, stacklevel=3)
+    return {k: v for k, v in item.items() if k in accepted and v is not None}

@@ -813,6 +813,7 @@ def _sample_python(
     seed: int,
     own: int | None = None,
     sets_link: float = 0.0,
+    n_threads: int = 1,
 ) -> dict[str, Any]:
     """Exact pure-Python FP64 adaptive MCMC twin (literal 0 C++ calls; exact port of C++ Rows/Error/cover)."""
     p = len(z)
@@ -946,6 +947,7 @@ def _sample_core(
     backend: str = "auto",
     own: int | None = None,
     sets_link: float = 0.0,
+    n_threads: int = 1,
 ) -> dict[str, Any]:
     """Canonicalized AOT C++20 / Pure-Python MCMC core (0.0 perm, sign, scale invariance)."""
     G_in = np.asarray(G, dtype=np.float64)
@@ -1035,6 +1037,7 @@ def _sample_core(
                 int(leads),
                 int(own_i),
                 float(sets_link),
+                int(n_threads) if int(n_threads) > 0 else 1,
                 _ptr(pq_c, _D),
                 _ptr(eff_c, _D),
                 _ptr(Kh_all, _D),
@@ -1404,7 +1407,7 @@ def finemap_insample(
     external LD panels (``panel_n=<n_ref>`` or ``panel_n="auto"``, denoised via Ledoit-Wolf 2020 ``Panel(R)``).
     For cross-ancestry, mismatched, or allele-flipped external LD panels, use ``apsidal.finemap()``.
     """
-    _, be, _ = validate_runtime_args(device, backend, n_threads)
+    _, be, nt = validate_runtime_args(device, backend, n_threads)
     z_a = np.asarray(z, dtype=np.float64).ravel()
     p = len(z_a)
     if p == 0:
@@ -1448,7 +1451,7 @@ def finemap_insample(
             people_val=explicit_n if explicit_n is not None else math.inf,
         )
 
-    sampler_kw = dict(coverage=float(coverage), link=float(min_purity), tol=float(tol), seed=int(seed), backend=be, **kw)
+    sampler_kw = dict(coverage=float(coverage), link=float(min_purity), tol=float(tol), seed=int(seed), backend=be, n_threads=nt, **kw)
 
     # Panel(R) Ledoit-Wolf (2020) denoised same-population mode (strictly on polymorphic idx_act)
     if isinstance(R, Panel) or panel_n is not None:
@@ -1571,6 +1574,15 @@ def finemap_insample(
         },
     )
 
+def fill_missing_genotypes(X: np.ndarray) -> np.ndarray:
+    """NaN genotypes replaced by the mean of the variant among the people who have one (0 if nobody has)."""
+    miss = np.isnan(X)
+    if not miss.any():
+        return X
+    seen = np.maximum(np.sum(~miss, axis=0), 1)
+    return np.where(miss, np.sum(np.where(miss, 0.0, X), axis=0) / seen, X)
+
+
 def finemap_qtl(
     X: np.ndarray,
     y: np.ndarray | str | os.PathLike[str] | PbxReader,
@@ -1604,7 +1616,7 @@ def finemap_qtl(
     For heavy-tailed quantitative traits (especially with rare MAF < 2% variants), apply a
     Blom rank inverse-normal transformation to ``y`` before calling.
     """
-    _, be, _ = validate_runtime_args(device, backend, n_threads)
+    _, be, nt = validate_runtime_args(device, backend, n_threads)
     X_a = np.asarray(X, dtype=np.float64)
     pbx_info_diag: dict[str, Any] | None = None
     if is_pbx_source(y):
@@ -1666,8 +1678,11 @@ def finemap_qtl(
         raise ValueError(f"y length ({len(y_a)}) must match X rows ({n})")
     if p0 == 0:
         return _empty_result(0, "insample_qtl")
-    if not (np.all(np.isfinite(X_a)) and np.all(np.isfinite(y_a))):
-        raise ValueError("X and y must contain finite values")
+    if not np.all(np.isfinite(y_a)):
+        raise ValueError("y must contain finite values")
+    if np.any(np.isinf(X_a)):
+        raise ValueError("X must not contain Inf values")
+    X_a = fill_missing_genotypes(X_a)
 
     # Two-pass shifted mean centering eliminates catastrophic shift cancellation on X/y/covariates
     X_c = X_a - X_a.mean(axis=0, keepdims=True)
@@ -1720,7 +1735,7 @@ def finemap_qtl(
 
     out_raw = _fit_grouped(
         U[y_ord][:, first].T, z_first, float(N_dof), v_grid, False, cls_use, tables, group,
-        coverage=float(coverage), link=float(min_purity), tol=float(tol), seed=int(seed), backend=be, **kw,
+        coverage=float(coverage), link=float(min_purity), tol=float(tol), seed=int(seed), backend=be, n_threads=nt, **kw,
     )
     pip_full = np.zeros(p0, dtype=np.float64)
     eff_full = np.zeros(p0, dtype=np.float64)
@@ -1992,3 +2007,76 @@ def _fit_cohorts_core(
             "draws": [(cl[g].tolist(), s.tolist()) for g, s in res["draws"]],
         },
     }
+
+
+def finemap_qtl_batch(
+    X: np.ndarray,
+    Y_list: Sequence[np.ndarray] | np.ndarray,
+    *,
+    covariates: np.ndarray | None = None,
+    coverage: float = 0.95,
+    min_purity: float = 0.5,
+    tol: float = 0.02,
+    device: str | None = None,
+    backend: str | None = None,
+    n_threads: int | None = None,
+    seed: int = 1,
+) -> list[FineMapResult]:
+    """Multi-gene cis-eQTL fine-mapping (the results do not depend on n_threads)."""
+    _, be, nt = validate_runtime_args(device, backend, n_threads)
+    if isinstance(Y_list, np.ndarray) and Y_list.ndim == 2:
+        ys = [Y_list[:, j] for j in range(Y_list.shape[1])]
+    else:
+        ys = list(Y_list)
+    if not ys:
+        return []
+
+    def _one(y_i: np.ndarray) -> FineMapResult:
+        return finemap_qtl(
+            X, y_i, covariates=covariates, coverage=coverage, min_purity=min_purity,
+            tol=tol, device=device, backend=be, n_threads=1, seed=int(seed),
+        )
+
+    from ._spectral import parallel_map_loci
+    return parallel_map_loci(_one, ys, nt)
+
+
+_LOCUS_FIELDS = ("z", "R", "panel_n", "classes", "tables", "coverage", "min_purity", "tol", "seed")
+
+
+def finemap_insample_batch(
+    loci: Sequence[tuple[np.ndarray, Any] | dict[str, Any]],
+    *,
+    coverage: float = 0.95,
+    min_purity: float = 0.5,
+    tol: float = 0.02,
+    device: str | None = None,
+    backend: str | None = None,
+    n_threads: int | None = None,
+    seed: int = 1,
+) -> list[FineMapResult]:
+    """finemap_insample() for many loci (the results do not depend on n_threads).
+
+    A locus is (z, R), (z, R, panel_n) or a dict of arguments of finemap_insample(): z, R, panel_n, classes, tables, coverage,
+    min_purity, tol, seed.
+    """
+    from ._spectral import item_arguments, parallel_map_loci
+
+    _, be, nt = validate_runtime_args(device, backend, n_threads)
+    norm: list[dict[str, Any]] = []
+    for idx_l, item in enumerate(loci):
+        if isinstance(item, (tuple, list)) and len(item) >= 2:
+            d_i: dict[str, Any] = {"z": item[0], "R": item[1]}
+            if len(item) >= 3:
+                d_i["panel_n"] = item[2]
+            norm.append(d_i)
+        elif isinstance(item, dict) and "z" in item and "R" in item:
+            norm.append(item_arguments(item, _LOCUS_FIELDS, f"loci[{idx_l}]"))
+        else:
+            raise ValueError(f"loci[{idx_l}] must be a (z, R) tuple or dict containing 'z' and 'R'")
+
+    def _one_l(item: dict[str, Any]) -> FineMapResult:
+        kw = {"coverage": coverage, "min_purity": min_purity, "tol": tol, "seed": int(seed), **item}
+        return finemap_insample(**kw, device=device, backend=be, n_threads=1)
+
+    return parallel_map_loci(_one_l, norm, nt)

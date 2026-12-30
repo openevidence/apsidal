@@ -15,6 +15,7 @@
 //   cohorts) share one causal set.  Each has its own LD, noise levels and variant states; a signal acts in any non-empty subset
 //   of them. Evidence stays on the log scale.  exp and log are written out in IEEE arithmetic: they vectorise without fast-math,
 //   and every machine computes the same numbers.
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <memory>
@@ -31,8 +32,6 @@
 #include <algorithm>
 using std::vector;
 typedef double D;
-// capacity: signals per region, data sets
-static constexpr int KM = 32, DM = 16;
 // log of nothing
 static constexpr D NONE = -1e300;
 // E f^2 / (E f)^2 of two unknown positive fractions. Shrinkage of the panel: most of its near-duplicates are duplicates in the
@@ -142,9 +141,21 @@ struct Rng { // SplitMix64. The seed is hashed first; without that, two seeds wo
     return std::sqrt(-2 * std::log(x)) * std::cos(6.283185307179586 * u());
   }
 };
-// u' A^-1 u and log|A| of a positive definite matrix (destroyed)
-static bool normal(int K, D* A, const D* u, D& q, D& logdet) {
-  D c[KM];
+// workspace that only grows: room for n numbers, contents not kept. Nothing is allocated once the largest problem has been seen
+struct Room {
+  vector<D> x;
+  D* operator()(size_t n) {
+    if (x.size() < n) {
+      const size_t m = std::max(n, 2 * x.size());
+      x.clear();
+      x.shrink_to_fit();
+      x.resize(m);
+    }
+    return x.data();
+  }
+};
+// u' A^-1 u and log|A| of a positive definite matrix (destroyed); c: room for K numbers
+static bool normal(int K, D* A, const D* u, D& q, D& logdet, D* c) {
   q = logdet = 0;
   for (int a = 0; a < K; a++) {
     for (int b = 0; b <= a; b++) {
@@ -416,36 +427,52 @@ struct Gap {
   int j = -1, n = 0, at[M] = {0};
   D r[M] = {0}, R[M * M] = {0}, w[M] = {0};
 };
-// only the rows of active variants are ever materialised
+// only the rows of active variants are ever materialised: the last ones used, and those held for the signals in place, whose
+// addresses stay valid until release(). There is room for three times as many rows as signals, and for no fewer than LEAST
 struct Panel {
   const Ref& f;
   int p;
-  static constexpr int M = 96;
-  vector<D> buf;
+  static constexpr int LEAST = 96;
+  vector<vector<D>> buf; // filled as they are needed
   vector<int> tag, slot;
   vector<long> age, seen;
+  vector<char> held;
   long clock = 0, now = 0; // now: counts the changes of the gaps, seen: those that a row knows of
   vector<Gap> gaps;
   vector<int> gap; // number of the gap at a variant, -1: measured
-  Panel(const Ref& f_)
-      : f(f_), p(f_.p), buf((size_t)M * f_.p), tag(M, -1), slot(f_.p, -1), age(M, 0), seen(M, 0), gap(f_.p, -1) {}
+  Panel(const Ref& f_) : f(f_), p(f_.p), slot(f_.p, -1), gap(f_.p, -1) { room(0); }
+  void room(int K) {
+    const size_t m = std::max<size_t>(LEAST, (size_t)3 * K);
+    if (m <= buf.size()) return;
+    buf.resize(m);
+    tag.resize(m, -1);
+    age.resize(m, 0);
+    seen.resize(m, 0);
+    held.resize(m, 0);
+  }
+  const D* hold(int j) {
+    const D* o = row(j);
+    held[slot[j]] = 1;
+    return o;
+  }
+  void release() { std::fill(held.begin(), held.end(), 0); }
   const D* row(int j) {
     int s = slot[j];
     if (s < 0) {
-      s = 0;
-      for (int i = 1; i < M; i++)
-        if (age[i] < age[s]) s = i;
+      for (int i = 0; i < (int)buf.size(); i++)
+        if (!held[i] && (s < 0 || age[i] < age[s])) s = i;
       if (tag[s] >= 0) slot[tag[s]] = -1;
       tag[s] = j;
       slot[j] = s;
       seen[s] = -1;
+      buf[s].resize(p);
       if (gap[j] < 0)
-        f.fill(j, &buf[(size_t)s * p]);
+        f.fill(j, buf[s].data());
       else
-        f.mix(gaps[gap[j]].at, gaps[gap[j]].w, gaps[gap[j]].n, &buf[(size_t)s * p]);
+        f.mix(gaps[gap[j]].at, gaps[gap[j]].w, gaps[gap[j]].n, buf[s].data());
     }
     age[s] = ++clock;
-    D* o = &buf[(size_t)s * p];
+    D* o = buf[s].data();
     if (seen[s] != now) {
       for (const Gap& x : gaps) {
         D y = 0;
@@ -461,6 +488,7 @@ struct Panel {
     now++;
     if (slot[j] >= 0) {
       age[slot[j]] = 0;
+      held[slot[j]] = 0;
       tag[slot[j]] = -1;
       slot[j] = -1;
     }
@@ -513,9 +541,12 @@ struct Data {
   vector<D> alone, odd;
   vector<D> xx, dim, Eg, VE, er, eq, L2, M2, T2; // nested-cohort shared own-noise buffers (allocated only when nest == true)
   int ia = 0, ip = 0, iu = 0;
-  int K = 0, g[KM + 1];
-  const D* rg[KM + 1];
-  D T = 0, w[KM + 1], wv[KM + 1], Gi[KM * KM], Gv[KM * KM]; // effects of the signals: exact and with variance v
+  int K = 0, seats = 0; // signals in place, signals there is room for
+  vector<int> g;
+  vector<const D*> rg;
+  D T = 0;
+  vector<D> w, wv, Gi, Gv; // effects of the signals: exact and with variance v
+  Room matA, vecU, vecC;
   // given g: explained part mu, residual kap (exact) and kv (effects of variance v), signal shares h and hv, LD-error shape q,
   // shrinkage load ba, own noise passed on by the signals bt
   vector<D> z, mu, kap, kv, h, hv, q, ba, bt, V;
@@ -541,7 +572,7 @@ struct Data {
   Data(const Input& i_, const Grids& g_, const Model& m_)
       : in(i_), G(g_), c(m_), p(i_.R->p), ld(*i_.R), z0(i_.z), re(i_.link, i_.link + p), pa(i_.parent, i_.parent + p), ord(i_.visit, i_.visit + p),
         kind(i_.kind), vary(i_.vary != 0), nest(i_.vary == 2), lflip(-xlog((D)p)), alone(p), z(i_.z, i_.z + p), mu(p), kap(p), kv(p),
-        h(p), hv(p), q(p), ba(p), bt(p), V((size_t)p * (KM + 1)), on(p), ed(p), eh(p), ev(p), ew(p), el(p), eu(p), ea(p), em(p),
+        h(p), hv(p), q(p), ba(p), bt(p), on(p), ed(p), eh(p), ev(p), ew(p), el(p), eu(p), ea(p), em(p),
         eb(p), ek(p), pk(p), lbf(p), lw(g_.nP), C0(p), C1(p), Nr(p), Ne(p), Y2(p), Mx(p), Sx(p), Wv(p), Pm(p), Lm(p), Et(p),
         Mm(p), Me(p), Lp(p), Ep(p), t1(p), t2(p), cq(p), ub(p), un(p), pack((size_t)p * 14), tally(2 * g_.nP),
         pairs((size_t)p * 6), cp(p + 1, 0), ci(p), when(p), own(i_.own, i_.own + p), mute(p, 0), late(p, 0), has(p, 0), first(p + 1, 0), st(p, CLEAN), ing(p, 0), redo(p, 0) {
@@ -551,8 +582,6 @@ struct Data {
     if (nest) {
       xx = own;
       dim = own;
-      Eg.assign((size_t)p * (KM + 1), 0.0);
-      VE.assign((size_t)p * (KM + 1), 0.0);
       er.assign(p, 0.0);
       eq.assign(p, 0.0);
       L2.assign((size_t)p * 5, 0.0);
@@ -594,6 +623,21 @@ struct Data {
     }
   }
   Par par() const { return Par{G.a[ia], G.phi[ip], G.nug[iu]}; }
+  // room for n signals, doubled when it runs out: a region holds as many signals as its data support
+  void seat(int n) {
+    if (n <= seats) return;
+    seats = std::max({n, 2 * seats, 4});
+    g.resize(seats);
+    rg.resize(seats);
+    for (vector<D>* a : {&w, &wv}) a->resize(seats);
+    for (vector<D>* a : {&Gi, &Gv}) a->resize((size_t)seats * seats);
+    for (vector<D>* a : {&V, &Eg, &VE}) {
+      if (a != &V && !nest) continue;
+      vector<D>().swap(*a); // written anew for every causal set
+      a->resize((size_t)seats * p);
+    }
+    ld.room(seats);
+  }
   D wild(int j) const { // log prior and density of a z-score that nothing explains
     const D v = 1 + own[j];
     return -2 * xlog((D)p) - LPI - 0.5 * xlog(v) - xlog(1 + z[j] * z[j] / v) + LS2PI;
@@ -718,7 +762,8 @@ struct Data {
       late[ld.gaps[i].j] = 0;
     }
     if (!follow || done.empty()) return;
-    for (int a = 0; a < K; a++) rg[a] = ld.row(g[a]);
+    ld.release();
+    for (int a = 0; a < K; a++) rg[a] = ld.hold(g[a]);
     for (int i : done) {
       const int j = ld.gaps[i].j;
       project(j, j + 1);
@@ -732,20 +777,22 @@ struct Data {
   bool cond(const int* gg, int KK) {
     for (int i = 0; i < K; i++) ing[g[i]] = 0;
     K = KK;
+    seat(K);
     for (int i = 0; i < K; i++) {
       g[i] = gg[i];
       ing[gg[i]] = 1;
     }
     renew();
     T = 0;
+    ld.release();
     if (K) {
-      D A[KM * KM], u[KM];
-      for (int a = 0; a < K; a++) rg[a] = ld.row(g[a]);
+      D *A = matA((size_t)K * K), *u = vecU(K);
+      for (int a = 0; a < K; a++) rg[a] = ld.hold(g[a]);
       for (int a = 0; a < K; a++) {
         u[a] = z[g[a]];
         for (int b = 0; b < K; b++) A[a * K + b] = a == b ? 1.0 : rg[a][g[b]];
       }
-      if (!invert(K, A, Gi)) return false;
+      if (!invert(K, A, Gi.data())) return false;
       for (int a = 0; a < K; a++) {
         w[a] = 0;
         for (int b = 0; b < K; b++) w[a] += Gi[a * K + b] * u[b];
@@ -754,7 +801,7 @@ struct Data {
       if (T < 0) T = 0;
       for (int a = 0; a < K; a++)
         for (int b = 0; b < K; b++) A[a * K + b] = a == b ? 1 + 1 / most(pv[g[a]], w[a] * w[a]) : rg[a][g[b]];
-      if (!invert(K, A, Gv)) return false;
+      if (!invert(K, A, Gv.data())) return false;
       for (int a = 0; a < K; a++) {
         wv[a] = 0;
         for (int b = 0; b < K; b++) wv[a] += Gv[a * K + b] * u[b];
@@ -765,7 +812,7 @@ struct Data {
     return true;
   }
   void extra() {
-    D S[KM * KM];
+    D* S = matA((size_t)K * K);
     for (int j = 0; j < p; j++) xx[j] = own[j];
     for (int a = 0; a < K; a++) {
       const D *ra = rg[a], ua = own[g[a]];
@@ -819,7 +866,19 @@ struct Data {
       D* Va = &V[(size_t)a * p];
       const D* ra = rg[a];
       for (int j = from; j < to; j++) Va[j] = 0;
-      for (int b = 0; b < K; b++) {
+      int b = 0;
+      for (; b + 3 < K; b += 4) { // the same sums in the same order, in fewer passes over the variants
+        const D *r0 = rg[b], *r1 = rg[b + 1], *r2 = rg[b + 2], *r3 = rg[b + 3], *x = &Gi[a * K + b], *y = &Gv[a * K + b];
+        const D x0 = x[0], x1 = x[1], x2 = x[2], x3 = x[3], y0 = y[0], y1 = y[1], y2 = y[2], y3 = y[3];
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC ivdep
+#endif
+        for (int j = from; j < to; j++) {
+          Va[j] = Va[j] + x0 * r0[j] + x1 * r1[j] + x2 * r2[j] + x3 * r3[j];
+          hw[j] = hw[j] - y0 * ra[j] * r0[j] - y1 * ra[j] * r1[j] - y2 * ra[j] * r2[j] - y3 * ra[j] * r3[j];
+        }
+      }
+      for (; b < K; b++) {
         const D *rb = rg[b], x = Gi[a * K + b], y = Gv[a * K + b];
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC ivdep
@@ -1623,31 +1682,54 @@ struct Out {
   vector<int> sw, ptr, idx;
   vector<float> val;
 };
+// the data sets in which a signal acts, any number of them: 256 in place, more on the heap. one: the signal has one effect in all data
+// sets in which it can act
+struct Mask {
+  static constexpr int WORDS = 4;
+  uint64_t in[WORDS] = {0};
+  vector<uint64_t> more;
+  bool one = false;
+  Mask() = default;
+  explicit Mask(int n) : more(n > 64 * WORDS ? (n + 63) / 64 - WORDS : 0) {}
+  static Mask of(int n, int d) {
+    Mask m(n);
+    m.set(d);
+    return m;
+  }
+  uint64_t& word(int i) { return i < WORDS ? in[i] : more[i - WORDS]; }
+  uint64_t word(int i) const { return i < WORDS ? in[i] : more[i - WORDS]; }
+  int words() const { return WORDS + (int)more.size(); }
+  void set(int d) { word(d >> 6) |= 1ull << (d & 63); }
+  bool has(int d) const { return word(d >> 6) >> (d & 63) & 1; }
+  int size() const {
+    int k = 0;
+    for (int i = 0; i < words(); i++) k += std::popcount(word(i));
+    return k;
+  }
+  bool only(int d) const { return has(d) && size() == 1; }
+  void join(const Mask& o) {
+    for (int i = 0; i < words(); i++) word(i) |= o.word(i);
+    one |= o.one;
+  }
+};
 // a signal acts in a non-empty subset of the n data sets; every size of subset is equally likely, and so is every subset of one
 // size. x: log Bayes factor of the signal in each data set (NONE: impossible there)
 struct Subsets {
   int n;
-  D ls[DM + 1];
-  Subsets(int n_) : n(n_) {
-    D b = 1;
-    ls[0] = 0;
+  vector<D> ls, e, F, B, N; // ls: log prior of one subset of every size; the others: work space
+  Subsets(int n_) : n(n_), ls(n_ + 1), e(n_ + 1), F((size_t)(n_ + 1) * (n_ + 1)), B(n_ + 1), N(n_ + 1) {
+    D b = 1; // number of subsets of size s, over 2^shift, so that it stays a finite number for any n
+    int shift = 0;
     for (int s = 1; s <= n; s++) {
       b = b * (n - s + 1) / s;
-      ls[s] = -xlog(n * b);
+      for (; b > 0x1p900; shift += 800) b *= 0x1p-800;
+      for (; b < 0x1p100 && shift; shift -= 800) b *= 0x1p800;
+      ls[s] = -xlog(n * b) - (shift ? shift * 0.6931471805599453 : 0);
     }
   }
-  static int size(unsigned m) {
-    int k = 0;
-    while (m) {
-      k += m & 1;
-      m >>= 1;
-    }
-    return k;
-  }
-  D prior(unsigned m) const { return ls[size(m)]; }
-  D mean(const D* x) const {
+  D prior(const Mask& m) const { return ls[m.size()]; }
+  D mean(const D* x) {
     if (n == 1) return x[0];
-    D e[DM + 1];
     e[0] = 0;
     for (int i = 1; i <= n; i++) e[i] = NONE;
     for (int d = 0; d < n; d++)
@@ -1657,59 +1739,61 @@ struct Subsets {
     for (int i = 1; i <= n; i++) y = join(y, e[i] + ls[i]);
     return y;
   }
-  // F[d][i]: weight of i data sets among the first d
-  void head(const D* x, D F[DM + 1][DM + 1]) const {
-    for (int i = 0; i <= n; i++) F[0][i] = i ? NONE : 0;
+  // at(d, i): weight of i data sets among the first d
+  D& at(int d, int i) { return F[(size_t)d * (n + 1) + i]; }
+  void head(const D* x) {
+    for (int i = 0; i <= n; i++) at(0, i) = i ? NONE : 0;
     for (int d = 0; d < n; d++)
-      for (int i = 0; i <= n; i++) F[d + 1][i] = i && x[d] > NONE / 2 ? join(F[d][i], F[d][i - 1] + x[d]) : F[d][i];
+      for (int i = 0; i <= n; i++) at(d + 1, i) = i && x[d] > NONE / 2 ? join(at(d, i), at(d, i - 1) + x[d]) : at(d, i);
   }
   // posterior probability that the signal acts in each data set. B[i]: weight of i among the first d, all later data sets summed
   // over
-  void act(const D* x, D* a) const {
+  void act(const D* x, D* a) {
     if (n == 1) {
       a[0] = 1;
       return;
     }
-    D F[DM + 1][DM + 1], B[DM + 1], N[DM + 1], all = NONE;
-    head(x, F);
+    D all = NONE;
+    head(x);
     for (int i = 0; i <= n; i++) B[i] = ls[i];
-    for (int i = 1; i <= n; i++) all = join(all, F[n][i] + ls[i]);
+    for (int i = 1; i <= n; i++) all = join(all, at(n, i) + ls[i]);
     for (int d = n - 1; d >= 0; d--) {
       const bool ok = x[d] > NONE / 2;
       D y = NONE;
       if (ok)
-        for (int i = 0; i <= d; i++) y = join(y, F[d][i] + x[d] + B[i + 1]);
+        for (int i = 0; i <= d; i++) y = join(y, at(d, i) + x[d] + B[i + 1]);
       a[d] = xexp(y - all);
       for (int i = 0; i <= n; i++) {
         N[i] = i ? B[i] : NONE;
         if (ok && i < n) N[i] = join(N[i], B[i + 1] + x[d]);
       }
-      for (int i = 0; i <= n; i++) B[i] = N[i];
+      B.swap(N);
     }
   }
-  unsigned draw(const D* x, Rng& r) const {
-    if (n == 1) return 1;
-    D F[DM + 1][DM + 1], l[DM];
-    head(x, F);
-    for (int i = 1; i <= n; i++) l[i - 1] = F[n][i] + ls[i];
-    int k = cat(l, n, r.u()) + 1;
-    unsigned m = 0;
+  Mask draw(const D* x, Rng& r) {
+    Mask m(n);
+    if (n == 1) {
+      m.set(0);
+      return m;
+    }
+    head(x);
+    for (int i = 1; i <= n; i++) e[i - 1] = at(n, i) + ls[i];
+    int k = cat(e.data(), n, r.u()) + 1;
     for (int d = n - 1; d >= 0 && k; d--)
-      if (x[d] > NONE / 2 && xlog(r.u()) < F[d][k - 1] + x[d] - F[d + 1][k]) {
-        m |= 1u << d;
+      if (x[d] > NONE / 2 && xlog(r.u()) < at(d, k - 1) + x[d] - at(d + 1, k)) {
+        m.set(d);
         k--;
       }
     return m;
   }
 };
-static constexpr unsigned ONE = 1u << 31; // mark of a signal that has one effect in all data sets in which it can act
 // n data sets say exp(B lam - A lam^2 / 2) about the effect lam of a signal, whose prior variance is v0 in each (widened to v if the
 // effect is larger). Log ratio of the evidence for one effect per allele, up to relative differences of 0, .1, .2, .42 or 1 between the
 // data sets (correlation rho), and for effects that have nothing to do with each other. Effects are measured in units of what each data
-// set knows, v0 / scale
-static D agree(int n, const D* A, const D* B, const D* v0, const D* v, D scale) {
+// set knows, v0 / scale. a: room for 2 n numbers
+static D agree(int n, const D* A, const D* B, const D* v0, const D* v, D scale, D* a) {
   static const D rho[5] = {1, 0.99, 0.96, 0.85, 0.5};
-  D a[DM], b[DM], own = 0, sa = 0, sb = 0, L[5], M = NONE, s = 0;
+  D *b = a + n, own = 0, sa = 0, sb = 0, L[5], M = NONE, s = 0;
   for (int d = 0; d < n; d++) {
     const D k = v0[d] / scale;
     own += 0.5 * (xlog(v0[d] / v[d]) - xlog(1 + v[d] * A[d]) + v[d] * B[d] * B[d] / (1 + v[d] * A[d]));
@@ -1736,9 +1820,9 @@ static D agree(int n, const D* A, const D* B, const D* v0, const D* v, D scale) 
 // state of the causal set at one sweep, kept for the comparison with a polygenic background; H: entropy of every location
 struct Snap {
   int K = 0;
-  int g[KM] = {0};
-  unsigned m[KM] = {0};
-  D H[KM] = {0};
+  vector<int> g;
+  vector<Mask> m;
+  vector<D> H;
 };
 // sampler over causal sets. A signal acts in a non-empty subset of the data sets, every size of subset being equally likely; with
 // one data set this is the plain model
@@ -1750,40 +1834,51 @@ struct Chain {
   const D* lpw;
   Rng r;
   vector<Data*> t;
-  int K = 0, g[KM + 1];
-  unsigned gm[KM + 1];
-  D more[KM + 1]; // log expected number of further signals when there are k
-  const Subsets parts;
-  D xs[DM];
-  vector<D> bf, lo, one; // one: probability that a signal has one effect in all data sets
-  vector<unsigned> all;  // in which it then acts
+  int K = 0;
+  vector<int> g;
+  vector<Mask> gm;
+  const D rate;
+  vector<D> further; // log expected number of further signals when there are k
+  Subsets parts;
+  vector<D> xs, acts, fourA, H;
+  vector<D> bf, lo, one; // one: probability that a signal has one effect in all data sets in which it can act
   vector<char> at;
-  vector<int> near;
+  vector<int> near, now, then;
   struct Seen {
     vector<D> bf, lo, one;
-    vector<unsigned> all;
     vector<int> near;
     vector<vector<D>> lbf;
   } aside;
   // sums over recorded sweeps
   Out* out = nullptr;
   D *pip = nullptr, *own = nullptr, *Kh = nullptr, *info = nullptr, *sf = nullptr, *hp = nullptr, *beta_sum = nullptr, *elbo_sum = nullptr;
-  Chain(const Input* in, const Grids* gr, int nD_, const Model& m, const D* lpw_, D rate, int Kmax_, uint64_t seed)
-      : p(in[0].R->p), nD(nD_), Kmax(std::min(Kmax_, KM - 1)), c(m), lp(xlog((D)p)), lpw(lpw_), r(seed), parts(nD_), bf(p), lo(p),
-        one(p), all(p), at(p, 0) {
+  Chain(const Input* in, const Grids* gr, int nD_, const Model& m, const D* lpw_, D rate_, int Kmax_, uint64_t seed)
+      : p(in[0].R->p), nD(nD_), Kmax(Kmax_), c(m), lp(xlog((D)p)), lpw(lpw_), r(seed), rate(rate_), parts(nD_), xs(nD_), acts(nD_),
+        fourA((size_t)6 * nD_), bf(p), lo(p), one(p), at(p, 0) {
     for (int d = 0; d < nD; d++) t.push_back(new Data(in[d], gr[d], m));
-    aside = Seen{vector<D>(p), vector<D>(p), vector<D>(p), vector<unsigned>(p), {}, vector<vector<D>>(nD, vector<D>(p))};
-    // a known rate, or the rate learned from k signals if the expected number is anywhere between 0 and 1: E[rate | k] =
-    // (k+1) b/a, where a and b are the sums of k!/i! over i > k and i > k + 1
-    for (int k = 0; k <= KM; k++) {
+    aside = Seen{vector<D>(p), vector<D>(p), vector<D>(p), {}, vector<vector<D>>(nD, vector<D>(p))};
+  }
+  // a known rate, or the rate learned from k signals if the expected number is anywhere between 0 and 1: E[rate | k] =
+  // (k+1) b/a, where a and b are the sums of k!/i! over i > k and i > k + 1
+  D more(int n) {
+    for (int k = (int)further.size(); k <= n; k++) {
       D a = 0, b = 0, f = 1;
       for (int i = k + 1; i < k + 40; i++) {
         f /= i;
         a += f;
         if (i > k + 1) b += f;
       }
-      more[k] = xlog(rate > 0 ? rate : (k + 1) * b / a);
+      further.push_back(xlog(rate > 0 ? rate : (k + 1) * b / a));
     }
+    return further[n];
+  }
+  // one more signal at j, which acts in the data sets m
+  void put(int j, Mask m) {
+    g.resize(K);
+    gm.resize(K);
+    g.push_back(j);
+    gm.push_back(std::move(m));
+    K++;
   }
   ~Chain() {
     for (Data* x : t) delete x;
@@ -1801,26 +1896,33 @@ struct Chain {
     for (int k = 0; k < K; k++)
       if (at[g[k]]) {
         n++;
-        ones += gm[k] >> 31;
+        ones += gm[k].one;
       }
     share(ones, n);
   }
   // log prior of the data sets m in which the next signal acts, both forms together. C: log ratio of the evidence for one effect and for
   // independent ones
-  D sub(unsigned m, D C = 0) const {
-    const D a = parts.prior(m & ~ONE) + lany;
-    return m & ONE ? join(a, C + lone) : a;
+  D sub(const Mask& m, D C = 0) const {
+    const D a = parts.prior(m) + lany;
+    return m.one ? join(a, C + lone) : a;
   }
-  // log Bayes factor of a signal at j that acts with one effect in all data sets in which it can (mask): the independent evidence of the
+  // the data sets in which a signal at j can act
+  Mask able(int j) const {
+    Mask m(nD);
+    for (int d = 0; d < nD; d++)
+      if (t[d]->lbf[j] > NONE / 2) m.set(d);
+    return m;
+  }
+  // log Bayes factor of a signal at j that acts with one effect in all data sets in which it can: the independent evidence of the
   // data sets, corrected by the ratio of the two integrals over the effects as far as the reference is right about the variant
-  D shared(int j, unsigned* mask) {
+  D shared(int j) {
     const D* x = logs(j);
-    D y = 0, sure = 1, A[DM], B[DM], v0[DM], v[DM];
+    D y = 0, sure = 1, *A = fourA.data(), *B = A + nD, *v0 = B + nD, *v = v0 + nD;
     int n = 0;
-    *mask = 0;
+    bool any = false;
     for (int d = 0; d < nD; d++) {
       if (x[d] <= NONE / 2) continue;
-      *mask |= 1u << d;
+      any = true;
       y += x[d];
       const Data& q = *t[d];
       if (q.silent(j)) continue;
@@ -1830,31 +1932,31 @@ struct Chain {
       v[n++] = most(q.pv[j], q.Y2[j]);
       sure *= q.Gn[j];
     }
-    if (!*mask) return NONE;
+    if (!any) return NONE;
     if (n < 2) return y;
-    const D C = agree(n, A, B, v0, v, c.v);
+    const D C = agree(n, A, B, v0, v, c.v, v + nD);
     return y + (C > 0 ? C + xlog(sure + (1 - sure) * xexp(-C)) : xlog(most(1 - sure + sure * xexp(C), 1e-300)));
   }
   D both(int j) {
     const D a = parts.mean(logs(j)) + lany;
     if (nD == 1) return a;
-    const D b = shared(j, &all[j]) + lone, y = join(a, b);
+    const D b = shared(j) + lone, y = join(a, b);
     one[j] = y > NONE / 2 ? xexp(b - y) : 0;
     return y;
   }
   const D* logs(int j) {
     for (int d = 0; d < nD; d++) xs[d] = t[d]->lbf[j];
-    return xs;
+    return xs.data();
   }
   bool coin(D a) {
     const D u = r.u();
     return xlog(u / (1 - u)) < a;
   }
   bool given(int d, int skip) {
-    int q[KM + 1], m = 0;
+    now.clear();
     for (int k = 0; k < K; k++)
-      if (k != skip && (gm[k] >> d & 1) && !t[d]->silent(g[k])) q[m++] = g[k];
-    if (!t[d]->cond(q, m)) return false;
+      if (k != skip && gm[k].has(d) && !t[d]->silent(g[k])) now.push_back(g[k]);
+    if (!t[d]->cond(now.data(), (int)now.size())) return false;
     t[d]->edges();
     return true;
   }
@@ -1887,7 +1989,6 @@ struct Chain {
     near.clear();
     if (b < 0) {
       std::fill(one.begin(), one.end(), 0.0);
-      std::fill(all.begin(), all.end(), 0u);
       for (int j = 0; j < p; j++) {
         bf[j] = 1.0 / p;
         near.push_back(j);
@@ -1943,7 +2044,7 @@ struct Chain {
         auto data_lml = [&](Data& dx) -> D {
           D ll = dx.weigh();
           if (dx.K > 0) {
-            D A[KM * KM], u[KM], q_, l_;
+            D *A = dx.matA((size_t)dx.K * dx.K), *u = dx.vecU(dx.K), q_, l_;
             for (int a = 0; a < dx.K; a++) {
               u[a] = dx.z[dx.g[a]];
               for (int b_ = 0; b_ < dx.K; b_++) {
@@ -1953,22 +2054,21 @@ struct Chain {
                   A[a * dx.K + b_] += dx.rg[a][dx.g[c_]] * most(dx.pv[dx.g[c_]], dx.w[c_] * dx.w[c_]) * dx.rg[b_][dx.g[c_]];
               }
             }
-            if (!normal(dx.K, A, u, q_, l_)) return NONE;
+            if (!normal(dx.K, A, u, q_, l_, dx.vecC(dx.K))) return NONE;
             ll -= 0.5 * (q_ + l_);
           }
           return ll;
         };
         const int K0 = x->K;
-        int g0[KM + 1];
-        std::copy(x->g, x->g + K0, g0);
+        then.assign(x->g.begin(), x->g.begin() + K0);
         const D L0 = ref_c.empty() ? NONE : data_lml(*x);
         if (L0 > NONE / 2) {
-          int g1[KM + 1];
-          std::copy(g0, g0 + K0, g1);
+          now = then;
+          now.push_back(-1);
           for (int jc : ref_c) {
             if (x->lbf[jc] <= NONE / 2) continue;
-            g1[K0] = jc;
-            if (x->cond(g1, K0 + 1)) {
+            now[K0] = jc;
+            if (x->cond(now.data(), K0 + 1)) {
               x->edges();
               const D L1 = data_lml(*x);
               x->lbf[jc] = L1 > NONE / 2 ? (L1 - L0) : NONE;
@@ -1976,7 +2076,7 @@ struct Chain {
               x->lbf[jc] = NONE;
             }
           }
-          x->cond(g0, K0);
+          x->cond(then.data(), K0);
           x->edges();
           x->weigh();
         }
@@ -2007,9 +2107,15 @@ struct Chain {
     return look(-1, enough);
   }
   void place(int k) {
-    const int j = g[k] = draw(bf.data(), p, r.u());
-    gm[k] = nD > 1 && r.u() < one[j] ? all[j] | ONE : parts.draw(logs(j), r);
-    if (!gm[k]) gm[k] = 1;
+    const int j = draw(bf.data(), p, r.u());
+    if (k == K) put(j, Mask(nD));
+    g[k] = j;
+    if (nD > 1 && r.u() < one[j]) {
+      gm[k] = able(j);
+      gm[k].one = true;
+    } else
+      gm[k] = parts.draw(logs(j), r);
+    if (!gm[k].size()) gm[k].set(0);
     at[j] = 1;
   }
   // is variant i close enough to j, in the LD of data set d, to take over a signal from it? (limits the search, not the result)
@@ -2022,7 +2128,6 @@ struct Chain {
     std::swap(bf, o.bf);
     std::swap(lo, o.lo);
     std::swap(one, o.one);
-    std::swap(all, o.all);
     std::swap(near, o.near);
     for (int d = 0; d < nD; d++) std::swap(t[d]->lbf, o.lbf[d]);
   }
@@ -2074,7 +2179,6 @@ struct Chain {
       if (!given(d, k)) {
         std::fill(bf.begin(), bf.end(), 0.0);
         std::fill(one.begin(), one.end(), 0.0);
-        std::fill(all.begin(), all.end(), 0u);
         bf[g[k]] = 1;
         near.assign(1, g[k]);
         return NONE;
@@ -2100,7 +2204,7 @@ struct Chain {
       for (int j = 0; j < p; j++) {
         int k = 0;
         while (k < K && g[k] != j) k++;
-        const bool own = k < K && (gm[k] & ~ONE) == 1u << d;
+        const bool own = k < K && gm[k].only(d);
         if (x.kind[j] || !(own || (k == K && x.st[j] != CLEAN && K < Kmax))) continue;
         if (own || !ready) {
           if (!given(d, own ? k : -1)) return;
@@ -2111,7 +2215,7 @@ struct Chain {
         at[j] = 0;
         share();
         at[j] = own;
-        const D signal = sub(1u << d) + more[own ? K - 1 : K] - lp + (lpw ? lpw[j] : 0);
+        const D signal = sub(Mask::of(nD, d)) + more(own ? K - 1 : K) - lp + (lpw ? lpw[j] : 0);
         const int now = own ? (x.st[j] == CLEAN ? 2 : 3) : x.st[j] == FLIP ? 0 : 1;
         D l[4] = {NONE, NONE, NONE, NONE}, a = x.turn(j, CLEAN);
         l[2] = a + x.single(j, true) + signal;
@@ -2133,8 +2237,7 @@ struct Chain {
         if (xlog(r.u()) > a) continue;
         x.turn(j, to[i]);
         if (i >= 2 && !own) {
-          g[K] = j;
-          gm[K++] = 1u << d;
+          put(j, Mask::of(nD, d));
           at[j] = 1;
           ready = false;
         } else if (i < 2 && own)
@@ -2150,9 +2253,10 @@ struct Chain {
         out->idx.push_back(j);
         out->val.push_back((float)b[j]);
         if (nD > 1) {
-          D a[DM];
-          parts.act(logs(j), a);
-          for (int d = 0; d < nD; d++) own[(size_t)d * p + j] += b[j] * (one[j] * (all[j] >> d & 1) + (1 - one[j]) * a[d]);
+          const D* x = logs(j);
+          D* a = acts.data();
+          parts.act(x, a);
+          for (int d = 0; d < nD; d++) own[(size_t)d * p + j] += b[j] * (one[j] * (x[d] > NONE / 2) + (1 - one[j]) * a[d]);
         }
       }
     }
@@ -2171,16 +2275,16 @@ struct Chain {
   // the LD-error level)
   D density() {
     D L = 0;
-    for (int k = 0, ones = 0; k < K; ones += gm[k++] >> 31) {
+    for (int k = 0, ones = 0; k < K; ones += gm[k++].one) {
       share(ones, k);
-      L += more[k] - lp + sub(gm[k]) + (lpw ? lpw[g[k]] : 0);
+      L += more(k) - lp + sub(gm[k]) + (lpw ? lpw[g[k]] : 0);
     }
     for (int d = 0; d < nD; d++) {
       if (!given(d, -1)) return NONE;
       Data& x = *t[d];
       L += x.weigh() + x.G.ln[x.iu];
       for (int j = 0; j < p; j++) L += x.st[j] != CLEAN && !x.kind[j] ? x.state(j) : 0;
-      D A[KM * KM], u[KM], q, l;
+      D *A = x.matA((size_t)x.K * x.K), *u = x.vecU(x.K), q, l;
       for (int a = 0; a < x.K; a++) {
         u[a] = x.z[x.g[a]];
         for (int b = 0; b < x.K; b++) {
@@ -2190,7 +2294,7 @@ struct Chain {
           for (int c_ = 0; c_ < x.K; c_++) A[a * x.K + b] += x.rg[a][x.g[c_]] * most(x.pv[x.g[c_]], x.w[c_] * x.w[c_]) * x.rg[b][x.g[c_]];
         }
       }
-      if (x.K && !normal(x.K, A, u, q, l)) return NONE;
+      if (x.K && !normal(x.K, A, u, q, l, x.vecC(x.K))) return NONE;
       if (x.K) L -= 0.5 * (q + l);
     }
     return L;
@@ -2198,8 +2302,9 @@ struct Chain {
   // an explanation of the data: causal set, states of the variants, noise levels
   struct State {
     D L = NONE; // its log density
-    int K = 0, g[KM + 1] = {0};
-    unsigned gm[KM + 1] = {0};
+    int K = 0;
+    vector<int> g;
+    vector<Mask> gm;
     vector<vector<signed char>> st;
     vector<int> level;
   };
@@ -2207,8 +2312,8 @@ struct Chain {
     State s;
     s.L = density();
     s.K = K;
-    std::copy(g, g + K, s.g);
-    std::copy(gm, gm + K, s.gm);
+    s.g.assign(g.begin(), g.begin() + K);
+    s.gm.assign(gm.begin(), gm.begin() + K);
     for (Data* x : t) {
       s.st.push_back(x->st);
       s.level.insert(s.level.end(), {x->ia, x->ip, x->iu});
@@ -2218,11 +2323,9 @@ struct Chain {
   void load(const State& s) {
     std::fill(at.begin(), at.end(), 0);
     K = s.K;
-    for (int k = 0; k < K; k++) {
-      g[k] = s.g[k];
-      gm[k] = s.gm[k];
-      at[g[k]] = 1;
-    }
+    g.assign(s.g.begin(), s.g.begin() + K);
+    gm.assign(s.gm.begin(), s.gm.begin() + K);
+    for (int j : g) at[j] = 1;
     for (int d = 0; d < nD; d++) {
       Data& x = *t[d];
       x.take(s.st.empty() ? vector<signed char>(p, CLEAN) : s.st[d]);
@@ -2257,7 +2360,8 @@ struct Chain {
     // every signal in turn, in rotated order: the last one is a uniform pick and doubles as the candidate for removal
     const int n = K, first = K ? std::min((int)(r.u() * K), K - 1) : 0;
     int last = -1;
-    D El = 0, H[KM + 1];
+    D El = 0;
+    H.resize(n);
     for (int i = 0; i < n; i++) {
       const int k = (first + i) % n;
       const D E = others(k);
@@ -2275,19 +2379,17 @@ struct Chain {
     if (keep && it % 2 == 1) {
       Snap q;
       q.K = K;
-      for (int k = 0; k < K; k++) {
-        q.g[k] = g[k];
-        q.m[k] = gm[k];
-        q.H[k] = H[k];
-      }
-      snaps.push_back(q);
+      q.g.assign(g.begin(), g.begin() + K);
+      q.m.assign(gm.begin(), gm.begin() + K);
+      q.H = H;
+      snaps.push_back(std::move(q));
     }
     if (r.u() < 0.5) {
       if (K < Kmax) {
-        const D enough = xlog(r.u()) - more[K] + xlog(K + 1.0);
-        if (fresh(enough) > enough) place(K++);
+        const D enough = xlog(r.u()) - more(K) + xlog(K + 1.0);
+        if (fresh(enough) > enough) place(K);
       }
-    } else if (last >= 0 && xlog(r.u()) < xlog((D)K) - more[K - 1] - El)
+    } else if (last >= 0 && xlog(r.u()) < xlog((D)K) - more(K - 1) - El)
       drop(last);
     if (keep) {
       Kh[K] += 1;
@@ -2297,7 +2399,8 @@ struct Chain {
           const Data& td = *t[d];
           const int kd = td.K;
           if (kd <= 0) continue;
-          D A_m[KM * KM], Inv_m[KM * KM], rhs[KM];
+          Data& w = *t[d];
+          D *A_m = w.matA((size_t)2 * kd * kd), *Inv_m = A_m + (size_t)kd * kd, *rhs = w.vecU(kd);
           for (int a = 0; a < kd; a++) {
             rhs[a] = td.z[td.g[a]];
             const D inv_va = 1.0 / most(td.pv[td.g[a]], 1e-6);
@@ -2538,7 +2641,7 @@ struct Bulk {
   std::map<std::pair<int, int>, vector<D>> quiet; // gain of a tile without LD to the signals, by tile and signal energy
   vector<int> home;                               // the tile whose core holds a variant
   // flip: share of the sweeps in which the allele of a variant was flipped, then in which it was an outlier; its state is the frequent one
-  Bulk(Data& x_, const D* post_, const D* flip, const D* level)
+  Bulk(Data& x_, const D* post_, const D* flip, const D* level, int n_threads = 0)
       : x(x_), post(post_), noise(level[0] + level[2]), phi(level[1]), home(x_.p, -1) {
     vector<signed char> st(x.p);
     for (int j = 0; j < x.p; j++) st[j] = flip[j] > 0.5 ? FLIP : flip[x.p + j] > 0.5 ? OUTLIER : CLEAN;
@@ -2571,8 +2674,9 @@ struct Bulk {
     }
     const int nt = (int)tile_C.size();
     vector<std::optional<Tile>> built(nt);
+    [[maybe_unused]] const int nt_omp = n_threads > 0 ? std::min(n_threads, nt) : nt;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic) if (nt > 1)
+#pragma omp parallel for num_threads(nt_omp) schedule(dynamic) if (nt > 1 && nt_omp > 1)
 #endif
     for (int t = 0; t < nt; t++) {
       built[t].emplace(x, std::move(tile_C[t]), tile_core[t], lb / largest, lb, level);
@@ -2684,8 +2788,9 @@ struct Bulk {
   // with noise R + O, O the noise every variant has of its own, with the LD error e that signals of this energy bring:
   // b = V R (R V R + R + O)^-1 u = (R + V^-1 + O R^-1 V^-1)^-1 u
   // var: variance of what is not known about each effect
-  bool fit(const int* g, int K, D e, D* R, D* u, D* b, D* v, D* var = nullptr) const {
-    D A[KM * KM], I[KM * KM], J[KM * KM], Om[KM * KM], OJ[KM * KM];
+  bool fit(const int* g, int K, D e, D* R, D* u, D* b, D* v, D* var = nullptr) {
+    const size_t KK = (size_t)K * K;
+    D *A = fitR(5 * KK), *I = A + KK, *J = I + KK, *Om = J + KK, *OJ = Om + KK;
     bool noisy = false;
     for (int a = 0; a < K; a++) {
       u[a] = x.z[g[a]];
@@ -2728,8 +2833,8 @@ struct Bulk {
     return true;
   }
   // LD error that a causal set brings: phi times the energy of its signals; -1: no fit
-  D lderror(const int* g, int K) const {
-    D R[KM * KM], u[KM], b[KM], v[KM], T = 0;
+  D lderror(const int* g, int K) {
+    D *R = errR((size_t)K * K + 3 * K), *u = R + (size_t)K * K, *b = u + K, *v = b + K, T = 0;
     for (int a = 0; a < K; a++) T = most(T, x.z[g[a]] * x.z[g[a]] / (1 + x.own[g[a]]));
     if (!K || !(phi > 0)) return 0;
     if (!fit(g, K, phi * T, R, u, b, v)) return -1;
@@ -2746,15 +2851,19 @@ struct Bulk {
   // c = change of the effects, r'Dr = r0'D r0 + sum over signals a of c_a F_a'D (r0 + r), in the tile whose core holds a
   bool evidence(const int* g, int K, D* E) {
     const int nP = x.G.nP;
-    D b[KM + 1][KM], T[KM + 1], Q[KM + 1][NW] = {{0}}, R[KM * KM], u[KM], v[KM];
-    int step[KM + 1];
+    vector<D> b_((size_t)(K + 1) * K), T(K + 1), Q((size_t)(K + 1) * NW), R_((size_t)K * K), u_(K), v_(K);
+    D *R = R_.data(), *u = u_.data(), *v = v_.data();
+    auto b = [&](int m) { return b_.data() + (size_t)m * K; }; // effects of the first m signals
+    vector<int> step(K + 1);
+    x.ld.room(K);
+    squares(g, K);
     const D err = lderror(g, K);
     if (err < 0) return false;
     for (int m = 0; m <= K; m++) {
       T[m] = 0;
-      if (m && (!fit(g, m, err, R, u, b[m], v) || !at_signals(g, m, R, u, v, Q[m]))) return false;
+      if (m && (!fit(g, m, err, R, u, b(m), v) || !at_signals(g, m, K, R, u, v, &Q[(size_t)m * NW]))) return false;
       for (int a = 0; a < m; a++)
-        for (int c = 0; c < m; c++) T[m] += b[m][a] * R[a * m + c] * b[m][c];
+        for (int c = 0; c < m; c++) T[m] += b(m)[a] * R[a * m + c] * b(m)[c];
       step[m] = T[m] > 0 ? (int)std::floor(64 * xlog(T[m]) + 0.5) : -1000000; // to 1.5%, so that quiet tiles are done once
       T[m] = T[m] > 0 ? xexp(step[m] / 64.0) : 0;
     }
@@ -2785,8 +2894,8 @@ struct Bulk {
       for (int a = 0; a < K; a++)
         if (!w[a]->F[t].empty())
           for (int i = 0; i < q.m; i++) {
-            r0[i] -= w[a]->F[t][i] * b[K][a];
-            e0[i] -= w[a]->Fc[t][i] * b[K][a];
+            r0[i] -= w[a]->F[t][i] * b(K)[a];
+            e0[i] -= w[a]->Fc[t][i] * b(K)[a];
           }
       for (int i = 0; i < q.m; i++) e0[i] *= r0[i];
       for (int m = 0; m <= K; m++) {
@@ -2795,14 +2904,14 @@ struct Bulk {
         for (int a = 0; a < m; a++)
           if (!w[a]->F[t].empty())
             for (int i = 0; i < q.m; i++) {
-              r[i] -= w[a]->F[t][i] * b[m][a];
-              load[i] += x.c.s2 * w[a]->S[t][i] * b[m][a] * b[m][a];
+              r[i] -= w[a]->F[t][i] * b(m)[a];
+              load[i] += x.c.s2 * w[a]->S[t][i] * b(m)[a] * b(m)[a];
             }
         for (int i = 0; i < q.m; i++) load[i] += (q.y[i] - r[i]) * (q.y[i] - r[i]);
         e = e0;
         for (int a = 0; a < K; a++)
           if (home[g[a]] == t) {
-            const D c = b[K][a] - (a < m ? b[m][a] : 0);
+            const D c = b(K)[a] - (a < m ? b(m)[a] : 0);
             for (int i = 0; i < q.m; i++) e[i] += c * w[a]->F[t][i] * (r0[i] + r[i]);
           }
         gain(q, e.data(), load.data(), T[m], sum[m].data());
@@ -2822,18 +2931,18 @@ struct Bulk {
         }
     }
     for (int m = 1; m <= K; m++)
-      add(g, m, K, b[m - 1], b[m], R, u, s.data(), S.data(), T[K], &fine[(size_t)(m - 1) * nP], &fine[(size_t)m * nP]);
+      add(g, m, K, b(m - 1), b(m), R, u, s.data(), S.data(), T[K], &fine[(size_t)(m - 1) * nP], &fine[(size_t)m * nP]);
     for (int m = 0; m <= K; m++) {
       D lead = 0;
       for (int a = 0; a < m; a++) {
-        lead += b[m][a] * s[a];
-        for (int c = 0; c < m; c++) lead -= 0.5 * b[m][a] * S[a * K + c] * b[m][c];
+        lead += b(m)[a] * s[a];
+        for (int c = 0; c < m; c++) lead -= 0.5 * b(m)[a] * S[a * K + c] * b(m)[c];
       }
       E[m] = NONE;
       for (int i = 0; i < NW; i++)
         for (int c = 0; c < nP; c++)
           if (post[c] > 1e-300)
-            E[m] = join(E[m], sum[m][(size_t)i * nP + c] + Q[m][i] + lead + fine[(size_t)m * nP + c] + xlog(post[c]));
+            E[m] = join(E[m], sum[m][(size_t)i * nP + c] + Q[(size_t)m * NW + i] + lead + fine[(size_t)m * nP + c] + xlog(post[c]));
     }
     return true;
   }
@@ -2844,9 +2953,9 @@ struct Bulk {
   // then anywhere between 0 and its prediction s without a signal, and anything with one. So a variant that disagrees with its
   // near-duplicates cannot outweigh the rest of the region
   void add(const int* g, int m, int K, const D* before, const D* after, const D* R, const D* u, const D* s, const D* S, D T,
-           const D* from, D* to) const {
+           const D* from, D* to) {
     const int j = m - 1;
-    D d[KM] = {0}, y = 0, H = 0;
+    D *d = fitR(m), y = 0, H = 0;
     for (int a = 0; a < m; a++) d[a] = after[a] - (a < j ? before[a] : 0);
     for (int a = 0; a < m; a++) {
       D e = u[a] - s[a];
@@ -2885,33 +2994,38 @@ struct Bulk {
         sum[(size_t)i * nP + c] += s;
       }
   }
-  // Marginal evidence of the signals = what their most probable effects l explain (the rest of evidence()) - l' V^-1 l / 2 - log |M| / |N| / 2,
-  // N the noise of sampling and background at the signals, M = N + R V R: here the last two, for every background size. l = V R M^-1 u
-  bool at_signals(const int* g, int K, const D* R, const D* u, const D* v, D* Q) {
-    D R2[KM * KM], tail = 0;
+  // R^2 at all signals of a causal set: sums over the measured variants, whose background it is
+  void squares(const int* g, int K) {
+    R2.resize((size_t)K * K);
     for (int a = 0; a < K; a++) {
-      tail += 0.5 * xlog(x.pv[g[a]] / v[a]);
       const D* ra = x.ld.row(g[a]);
       for (int c = 0; c <= a; c++) {
         const D* rc = x.ld.row(g[c]);
         D t = dot(ra, rc, x.p);
-        for (const Gap& y : x.ld.gaps) t -= ra[y.j] * rc[y.j]; // the background is that of the measured variants
-        R2[a * K + c] = R2[c * K + a] = t;
+        for (const Gap& y : x.ld.gaps) t -= ra[y.j] * rc[y.j];
+        R2[(size_t)a * K + c] = R2[(size_t)c * K + a] = t;
       }
     }
+  }
+  // Marginal evidence of the signals = what their most probable effects l explain (the rest of evidence()) - l' V^-1 l / 2 - log |M| / |N| / 2,
+  // N the noise of sampling and background at the signals, M = N + R V R: here the last two, for every background size. l = V R M^-1 u.
+  // The first K of all signals for which squares() was called
+  bool at_signals(const int* g, int K, int all, const D* R, const D* u, const D* v, D* Q) {
+    const size_t KK = (size_t)K * K;
+    D *N = sigR(4 * KK + K), *M = N + KK, *I = M + KK, *A = I + KK, *work = A + KK, tail = 0;
+    for (int a = 0; a < K; a++) tail += 0.5 * xlog(x.pv[g[a]] / v[a]);
     for (int i = 0; i < NW; i++) {
       const D w = size[i] * dirs / most((D)known, 1);
-      D N[KM * KM], M[KM * KM], I[KM * KM], q1, q2, d1, d2, q = 0;
+      D q1, q2, d1, d2, q = 0;
       for (int a = 0; a < K; a++)
         for (int c = 0; c < K; c++) {
           N[a * K + c] = M[a * K + c] = x.nest
-              ? R[a * K + c] * (1 + std::min(x.own[g[a]], x.own[g[c]])) + w * R2[a * K + c]
-              : R[a * K + c] + w * R2[a * K + c] + (a == c ? x.own[g[a]] : 0);
+              ? R[a * K + c] * (1 + std::min(x.own[g[a]], x.own[g[c]])) + w * R2[(size_t)a * all + c]
+              : R[a * K + c] + w * R2[(size_t)a * all + c] + (a == c ? x.own[g[a]] : 0);
           for (int e = 0; e < K; e++) M[a * K + c] += R[a * K + e] * v[e] * R[e * K + c];
         }
-      D A[KM * KM];
-      std::copy(M, M + K * K, A);
-      if (!normal(K, N, u, q1, d1) || !normal(K, M, u, q2, d2) || !invert(K, A, I)) return false;
+      std::copy(M, M + KK, A);
+      if (!normal(K, N, u, q1, d1, work) || !normal(K, M, u, q2, d2, work) || !invert(K, A, I)) return false;
       for (int e = 0; e < K; e++) {
         D y = 0;
         for (int a = 0; a < K; a++)
@@ -2922,7 +3036,8 @@ struct Bulk {
     }
     return true;
   }
-  vector<D> buf;
+  vector<D> buf, R2;
+  Room fitR, errR, sigR;
   int known = 0;
 };
 
@@ -3305,7 +3420,7 @@ void causal_block_tree(const void* h, int root, int* pa, int* ord, D* re) {
 }
 void* causal_block_chain(const Input* in, const Grids* gr, int nD, const Model* m, const D* lpw, D rate, int Kmax,
                          uint64_t seed) {
-  if (nD < 1 || nD > DM) return nullptr;
+  if (nD < 1) return nullptr;
   return new Chain(in, gr, nD, *m, lpw, rate, Kmax, seed);
 }
 void causal_block_chain_close(void* c) { delete (Chain*)c; }
@@ -3322,13 +3437,19 @@ void* causal_block_run(void* chain, int nb, int ns, D* pip, D* own, D* Kh, D* in
   x.hp = hp;
   x.beta_sum = beta_sum;
   x.elbo_sum = elbo_sum;
-  for (int it = 0; it < nb + ns; it++) x.sweep(it - nb, it >= nb);
+  for (int it = 0; it < nb; it++) x.sweep(it - nb, false);
+  // A sweep adds a signal at most every second time, so the warm-up goes on until it is twice as long as the signals in place needed to
+  // come in one by one: by then half of all chances to add another one have passed unused
+  if (nb > 0)
+    for (int it = nb; it < 4 * x.K; it++) x.sweep((it - nb) % 4 - 4, false);
+  for (int it = 0; it < ns; it++) x.sweep(it, true);
   return o;
 }
-void causal_block_start(void** chain, int n, int m, int nb) {
+void causal_block_start(void** chain, int n, int m, int nb, int n_threads) {
   vector<Chain::State> own(n);
+  [[maybe_unused]] const int nt_omp = n_threads > 0 ? std::min(n_threads, n) : n;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (n > 1)
+#pragma omp parallel for num_threads(nt_omp) schedule(static) if (n > 1 && nt_omp > 1)
 #endif
   for (int c = 0; c < n; c++) {
     Chain& x = *(Chain*)chain[c];
@@ -3373,7 +3494,7 @@ void causal_block_start(void** chain, int n, int m, int nb) {
               for (int ci = 0; ci < nc; ci++) {
                 Chain::State cand = s;
                 cand.g[a] = best_j[ci];
-                cand.gm[a] |= cand.gm[b];
+                cand.gm[a].join(cand.gm[b]);
                 cand.g[b] = cand.g[cand.K - 1];
                 cand.gm[b] = cand.gm[cand.K - 1];
                 cand.K--;
@@ -3405,65 +3526,69 @@ void causal_block_start(void** chain, int n, int m, int nb) {
 D causal_block_state(void* chain, int sweeps, int* K, int* g, signed char* st) {
   Chain& c = *(Chain*)chain;
   Chain::State s;
-  s.K = std::max(0, std::min(*K, KM));
-  std::copy(g, g + s.K, s.g);
-  std::fill(s.gm, s.gm + s.K, 1u);
+  s.K = std::max(0, *K);
+  s.g.assign(g, g + s.K);
+  s.gm.assign(s.K, Mask::of(c.nD, 0));
   s.st.push_back(vector<signed char>(st, st + c.p));
   s.level.assign(3, 0);
   c.load(s);
   for (int i = 0; i < sweeps; i++) c.sweep(i, false);
   s = c.save();
   *K = s.K;
-  std::copy(s.g, s.g + s.K, g);
+  std::copy(s.g.begin(), s.g.end(), g);
   std::copy(s.st[0].begin(), s.st[0].end(), st);
   return s.L;
 }
-void causal_block_support(void** chain, int n, const D* post, const D* level, const D* flip, D* odds, D* share, D* count) {
+void causal_block_support(void** chain, int n, const D* post, const D* level, const D* flip, int cap, D* odds, D* share, D* count,
+                          int n_threads) {
   Chain& c = *(Chain*)chain[0];
   vector<Bulk> B;
   B.reserve(c.nD);
   for (int d = 0; d < c.nD; d++)
-    B.emplace_back(*c.t[d], post + (size_t)d * c.t[d]->G.nP, flip + (size_t)2 * c.p * d, level + 4 * d);
+    B.emplace_back(*c.t[d], post + (size_t)d * c.t[d]->G.nP, flip + (size_t)2 * c.p * d, level + 4 * d, n_threads);
   vector<vector<int>> order;
-  D seen[KM + 1] = {0};
-  std::fill(odds, odds + KM + 1, 0.0);
+  vector<D> seen(cap + 1, 0.0);
+  std::fill(odds, odds + cap + 1, 0.0);
   for (int i = 0; i < n; i++)
     for (const Snap& S : ((Chain*)chain[i])->snaps) {
-      D e[KM] = {0}, l[KM + 1] = {0};
-      int o[KM], g[KM], at[KM];
+      vector<D> e(S.K, 0.0), l(S.K + 1, 0.0);
+      vector<int> o(S.K), g(S.K), at(S.K);
       bool ok = true;
       auto acting = [&](int d) {
         int K = 0;
         for (int k = 0; k < S.K; k++)
-          if ((S.m[o[k]] >> d & 1) && !c.t[d]->silent(S.g[o[k]])) {
+          if (S.m[o[k]].has(d) && !c.t[d]->silent(S.g[o[k]])) {
             at[K] = k;
             g[K++] = S.g[o[k]];
           }
         return K;
       };
-      D A[KM][DM], Y[KM][DM], v0[KM][DM], w[KM][DM];
-      int nd[KM] = {0};
+      const int nD = c.nD;
+      vector<D> A((size_t)S.K * nD), Y(A), v0(A), w(A), work(2 * nD);
+      vector<int> nd(S.K, 0);
       for (int k = 0; k < S.K; k++) o[k] = k;
       for (int d = 0; d < c.nD && ok; d++) {
-        D R[KM * KM], u[KM], b[KM], v[KM], var[KM];
         const int K = acting(d);
-        const D err = K ? B[d].lderror(g, K) : 0;
-        ok = !K || (err >= 0 && B[d].fit(g, K, err, R, u, b, v, var));
+        c.t[d]->ld.room(K);
+        vector<D> R((size_t)K * K), u(K), b(K), v(K), var(K);
+        const D err = K ? B[d].lderror(g.data(), K) : 0;
+        ok = !K || (err >= 0 && B[d].fit(g.data(), K, err, R.data(), u.data(), b.data(), v.data(), var.data()));
         for (int k = 0; k < K && ok; k++) {
-          const int a = at[k], idx_d = nd[a]++;
+          const int a = at[k];
+          const size_t i_ = (size_t)a * nD + nd[a]++;
           e[a] += b[k] * b[k];
-          v0[a][idx_d] = c.t[d]->pv[g[k]];
-          w[a][idx_d] = v[k];
-          A[a][idx_d] = most(1 / var[k] - 1 / v[k], 0);
-          Y[a][idx_d] = b[k] / var[k];
+          v0[i_] = c.t[d]->pv[g[k]];
+          w[i_] = v[k];
+          A[i_] = most(1 / var[k] - 1 / v[k], 0);
+          Y[i_] = b[k] / var[k];
         }
       }
-      std::sort(o, o + S.K, [&](int a, int b) { return e[a] != e[b] ? e[a] > e[b] : S.g[a] < S.g[b]; });
+      std::sort(o.begin(), o.end(), [&](int a, int b) { return e[a] != e[b] ? e[a] > e[b] : S.g[a] < S.g[b]; });
       for (int d = 0; d < c.nD && ok; d++) {
-        D E[KM + 1];
         const int K = acting(d);
         if (!K) continue;
-        ok = B[d].evidence(g, K, E);
+        vector<D> E(K + 1);
+        ok = B[d].evidence(g.data(), K, E.data());
         for (int k = 1, m = 0; k <= S.K && ok; k++) {
           if (m < K && at[m] == k - 1) m++;
           l[k] += E[m] - E[0];
@@ -3471,14 +3596,16 @@ void causal_block_support(void** chain, int n, const D* post, const D* level, co
       }
       if (!ok || !S.K) continue;
       order.emplace_back();
-      D prior = 0, less = NONE, more[KM + 2];
+      D prior = 0, less = NONE;
+      vector<D> more(S.K + 2);
       for (int k = 0, ones = 0; k <= S.K; k++) {
         if (k) {
           const int a = o[k - 1], j = S.g[a];
           order.back().push_back(j);
-          const D C = (S.m[a] & ONE) && nd[a] > 1 ? agree(nd[a], A[a], Y[a], v0[a], w[a], c.c.v) : 0;
+          const size_t i_ = (size_t)a * nD;
+          const D C = S.m[a].one && nd[a] > 1 ? agree(nd[a], &A[i_], &Y[i_], &v0[i_], &w[i_], c.c.v, work.data()) : 0;
           c.share(ones, k - 1);
-          ones += S.m[a] >> 31;
+          ones += S.m[a].one;
           prior += S.H[a] - c.lp + xlog((D)k) + c.sub(S.m[a], C) + (c.lpw ? c.lpw[j] : 0);
         }
         l[k] += prior - xlog(k + 1.0) - (k < S.K ? xlog(k + 2.0) : 0);
@@ -3492,7 +3619,7 @@ void causal_block_support(void** chain, int n, const D* post, const D* level, co
       }
     }
   odds[0] = -NONE;
-  for (int k = 1; k <= KM; k++) odds[k] = seen[k] > 0 ? std::min(odds[k] / seen[k], odds[k - 1]) : NONE;
+  for (int k = 1; k <= cap; k++) odds[k] = seen[k] > 0 ? std::min(odds[k] / seen[k], odds[k - 1]) : NONE;
   for (const vector<int>& o : order)
     for (size_t k = 0; k < o.size(); k++) {
       share[o[k]] += 1 / (1 + xexp(std::min(-odds[k + 1], 700.0)));
@@ -3500,8 +3627,7 @@ void causal_block_support(void** chain, int n, const D* post, const D* level, co
     }
 }
 void causal_block_evidence(void* chain, int d, const D* post, const D* level, const D* flip, const int* g, int K, D* E) {
-  const int Kc = std::max(0, std::min(K, KM));
-  Bulk(*((Chain*)chain)->t[d], post, flip, level).evidence(g, Kc, E);
+  Bulk(*((Chain*)chain)->t[d], post, flip, level, 0).evidence(g, std::max(0, K), E);
 }
 void causal_block_size(void* h, int* n) {
   Out* o = (Out*)h;
@@ -3552,13 +3678,12 @@ void causal_block_subsets(int n, const D* x, D* mean, D* act) {
 }
 void causal_block_probe(const Input* in, const Grids* gr, const Model* m, const int* g, int K, const signed char* st, int ia,
                         int ip, int iu, D* out, D* lbf) {
-  const int Kc = std::max(0, std::min(K, KM));
   Data x(*in, *gr, *m);
   x.take(vector<signed char>(st, st + x.p));
   x.ia = ia;
   x.ip = ip;
   x.iu = iu;
-  x.cond(g, Kc);
+  x.cond(g, std::max(0, K));
   x.edges();
   out[0] = x.loglik(x.par());
   x.weigh();

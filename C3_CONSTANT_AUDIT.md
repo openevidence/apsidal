@@ -18,7 +18,7 @@
 | `v` (causal effect prior variance) | `_engine.py` / `apsidal_core.cpp` | `100.0` | `50.0 / 200.0` | `0.0057` | `0.0500` | `0/20` / `0/20` | `OPEN_SENSITIVE` |
 | `pu` (flip/outlier prior) | `_engine.py` / `apsidal_core.cpp` | `0.01` | `0.005 / 0.02` | `0.0057` | `0.0167` | `0/20` / `0/20` | `OPEN_SENSITIVE` |
 | `ratio` (LD-error/shrinkage coupling) | `_engine.py` | `(1.5, 1.0)` | `(0.75, 1.0) / (3.0, 1.0)` & `(1.5, 0.5) / (1.5, 2.0)` | `0.0106` | `0.0500` | `0/20` / `0/20` | `OPEN_SENSITIVE` |
-| `Kmax` (max causal signals) | `_engine.py` | `12` | `6 / 24` | `0.0010` | `0.0166` | `0/20` / `0/20` | `HARMLESS_FLAT` (on 1–12 signal loci; denser regions return fewer sets, 8 at 16 and 20 signals and 0 at 30 or more, documented as an explicit v0.16.0 tradeoff in README.md and Figure 1 Panel A) |
+| `Kmax` (max causal signals) | `_engine.py` | none | n/a | n/a | n/a | n/a | `REMOVED` (no limit unless a caller sets one; the number of signals is inferred) |
 
 ## 2. Complete C++20 (`apsidal_core.cpp`), Colocalization (`_engine.py`), API (`_api.py`), and V2G (`_link.py`) Constant Inventory
 
@@ -29,7 +29,9 @@
 | `WMAX`, `w[10]` (background window cap/grid) | `apsidal_core.cpp` | `30`, log-spaced grid | `INFRA/GRID` (polygenic background quadrature grid) |
 | `CORE = 16`, `HALO = 8`, `TILE_CAP = 2048` | `apsidal_core.cpp` | `16, 8, 2048` | `INFRA/TILE` (bounded-memory large-locus tiling; continuity verified across `2047->2049` & `4096->4097`) |
 | `close(): q*q >= 0.1` | `apsidal_core.cpp` | `0.1` | `INFRA/PROPOSAL` (MCMC local swap candidate neighborhood; detailed balance preserved) |
-| `DM = 16`, `KM = 32` | `apsidal_core.cpp` | `16, 32` | `INFRA/CAPACITY` (max 16 cohorts validated in Python+C++, max 32 tracked active signals) |
+| Warm-up sweeps per signal | `apsidal_core.cpp`, `_engine.py` | `4` | `DERIVED` (a sweep adds at most one signal every second time; twice that) |
+| Places to gather sets around | `_engine.py` | `max(24, 2 x signals)` | `INFRA` (bounds the search for set centers, twice the most signals in a sweep) |
+| Cached LD rows | `apsidal_core.cpp` | `max(96, 3 x signals)` | `INFRA/MEMORY` (cache size, no effect on results) |
 | Analytic `Gap` missing-variant projection | `apsidal_core.cpp` | `0` new constants | `DERIVED` (closed-form precision-weighted LD mean + conditional variance for unmeasured variants) |
 | Multi-cohort shared-effect `agree`/`shared` | `apsidal_core.cpp` | `0` new constants | `DERIVED` (empirical-Bayes cross-cohort effect correlation & per-cohort information `know`/`pv`) |
 | Branchless `UNSEEN` leave-one-out Bayes mixture | `apsidal_core.cpp` | `0` new constants | `DERIVED` (`w_sq = (a+f)^2 / ((a+f)^2 + r2bar^2)` prior + `q = r2bar` spike-and-slab posterior) |

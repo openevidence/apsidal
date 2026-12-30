@@ -11,7 +11,7 @@ import apsidal._engine as eng
 
 
 def test_version_and_public_exports() -> None:
-    assert apsidal.__version__ == "0.19.0"
+    assert apsidal.__version__ == "0.20.0"
     for sym in (
         "finemap", "finemap_batch", "finemap_multi_ancestry",
         "coloc", "coloc_batch", "coloc_multi", "link_genes",
@@ -263,13 +263,13 @@ def test_v015_allele_sign_flip_exact_exchangeability() -> None:
     assert float(np.max(np.abs(r_pos.pip - r_neg.pip))) == 0.0
 
 
-def test_v015_r2_cohort_limit_raises_value_error() -> None:
-    """Passing M > 16 cohorts raises a clean ValueError instead of overflowing fixed C++ DM=16 stack arrays."""
+def test_v015_r2_seventeen_cohorts_run() -> None:
+    """17 cohorts, one more than earlier versions accepted, share one strong signal and find it."""
     R10 = np.eye(10, dtype=np.float64)
     z10 = np.zeros(10, dtype=np.float64)
     z10[0] = 8.0
-    with pytest.raises(ValueError):
-        apsidal.finemap_multi_ancestry([z10] * 17, [R10] * 17)
+    res = apsidal.finemap_multi_ancestry([z10] * 17, [R10] * 17)
+    assert [s["variants"] for s in res.credible_sets] == [[0]]
 
 
 def test_v015_r2_backend_cpp_numpy_and_validate_z_R() -> None:

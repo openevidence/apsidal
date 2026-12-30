@@ -560,7 +560,7 @@ class Signals:
             "location": a / max(total, 1e-300),
         }, C
 
-    def sets(self, level: float = 0.95, leads: int = 24, use_native: bool = True) -> tuple[list[dict[str, Any]], list[tuple[float, float]]]:
+    def sets(self, level: float = 0.95, use_native: bool = True) -> tuple[list[dict[str, Any]], list[tuple[float, float]]]:
         if not self.rows:
             return [], []
         A = sp.vstack(self.rows, format="csr")
@@ -573,6 +573,8 @@ class Signals:
             return out, mass
         first = np.flatnonzero(np.r_[True, sw[1:] != sw[:-1]]).astype(np.int32)
         n_groups = int(len(first))
+        # twice as many places to gather signals around as any sweep has signals; 24 for up to 12 of them
+        leads = max(24, 2 * int(np.diff(np.r_[first, N]).max()))
         out_buf = np.empty(n_groups, dtype=np.int32)
         _lib = library() if (use_native and native_available()) else None
 
@@ -805,12 +807,30 @@ def _canonical_tie_groups(
     return new_order, new_sign, dup_group, sym_group
 
 
+def _signal_counts(k_post: np.ndarray) -> np.ndarray:
+    """Posterior of the number of signals 0, 1, ... up to the largest number ever sampled (at least 12, where the run allows it)."""
+    used = np.flatnonzero(k_post)
+    return k_post[: max(int(used[-1]) if used.size else 0, 12) + 1]
+
+
 def _further(k: int, rate: float | None = None) -> float:
     """Expected number of further signals given k: fixed rate or learned from k signals (matching C++ Chain::more)."""
     if rate is not None:
         return float(rate)
     t = np.cumprod(1.0 / np.arange(k + 1, k + 40, dtype=np.float64))
     return float((k + 1) * t[1:].sum() / t.sum())
+
+
+class _MoreSignals(dict):
+    """Log expected number of further signals when there are k, worked out when first asked for (C++ Chain::more)."""
+
+    def __init__(self, rate: float | None):
+        super().__init__()
+        self.rate = rate
+
+    def __missing__(self, k: int) -> float:
+        self[k] = math.log(max(_further(k, self.rate), 1e-12))
+        return self[k]
 
 
 # ==============================================================================
@@ -1656,14 +1676,14 @@ def _finemap_engine_python(
     elbo_nn_cnt = 0
     l_null_0_acc = 0.0
     l_null_0_cnt = 0
-    Kh = np.zeros(33, dtype=np.float64)
+    Kh = np.zeros(int(Kmax) + 1, dtype=np.float64)
     a_acc = np.zeros(nD, dtype=np.float64)
     phi_acc = np.zeros(nD, dtype=np.float64)
     nug_acc = np.zeros(nD, dtype=np.float64)
     phi_post_acc = np.zeros((nD, len(E_grid)), dtype=np.float64)
     flip_acc = np.zeros((nD, p), dtype=np.float64)
     out_acc = np.zeros((nD, p), dtype=np.float64)
-    more_log = np.array([math.log(max(_further(k, rate), 1e-12)) for k in range(33)], dtype=np.float64)
+    more_log = _MoreSignals(rate)
 
     total_kept = 0
     sampled_gs: list[list[int]] = []
@@ -1697,7 +1717,7 @@ def _finemap_engine_python(
                 for lm in l_mats:
                     log_prod += np.logaddexp(0.0, lm)
                 empty_sub = np.where(log_prod > 1e-12, log_prod + np.log(np.maximum(1.0 - np.exp(-log_prod), 1e-300)), -1e300)
-                tot = lp_var + empty_sub - math.log(float((1 << nD) - 1))
+                tot = lp_var + empty_sub - math.log((1 << nD) - 1)
             if g_base:
                 tot[g_base] = -1e300
             # Mirror C++ Chain::look() 1-to-1: use exact O(p) Data::factors() (+ tree denoise) everywhere,
@@ -1732,7 +1752,7 @@ def _finemap_engine_python(
                                 else:
                                     lp_s = sum(math.log1p(math.exp(min(x, 60.0))) if x < 60.0 else x for x in l_ds)
                                     val_s = (lp_s + math.log(max(1.0 - math.exp(-lp_s), 1e-300))) if lp_s > 1e-12 else -1e300
-                                    ex_tot[j_c] = float(lp_var[j_c]) + val_s - math.log(float((1 << nD) - 1))
+                                    ex_tot[j_c] = float(lp_var[j_c]) + val_s - math.log((1 << nD) - 1)
                         ref_map = {j_c: float(ex_tot[j_c]) for j_c in cand if float(ex_tot[j_c]) != float(tot[j_c])}
                         shifts_full = [v_ex - float(tot[j_c]) for j_c, v_ex in ref_map.items() if not own_mask[j_c]]
                         if shifts_full:
@@ -1761,7 +1781,7 @@ def _finemap_engine_python(
             return True, sum(td.L_cur for td in datas)
 
         # Clean greedy birth warm-start before burn-in (mirrors C++ causal_block_start so multi-signal loci start in the MAP basin!)
-        for _ in range(min(int(Kmax), 6)):
+        while len(g_cur) < int(Kmax):
             lbf_w = _joint_lbf_add(g_cur, exact_refine=True)
             mx_w = float(np.max(lbf_w))
             if mx_w <= -1e100:
@@ -1811,11 +1831,15 @@ def _finemap_engine_python(
                         td.cond(g_cur)
                     break
 
-        n_steps = n_burn + n_rounds * n_samp
-        for it in range(n_steps):
-            keep = it >= n_burn
+        # Warm-up as in C++ causal_block_run: four sweeps for every signal in place, as a sweep adds one at most every second time
+        it, burn_c = -1, n_burn
+        while it + 1 < burn_c + n_rounds * n_samp:
+            it += 1
+            if it == burn_c and it < 4 * len(g_cur):
+                burn_c += 1
+            keep = it >= burn_c
             # 1. Gibbs update of nuisance levels (a, phi, nug) and 3-state (clean/flip/outlier)
-            if it < n_burn or it % (1 if p <= 256 else 2) == 0:
+            if it < burn_c or it % (1 if p <= 256 else 2) == 0:
                 for td in datas:
                     td.sample_nuisance(rng)
             if pu > 0.0 and it >= 1 and it % 2 == 1:
@@ -1935,7 +1959,7 @@ def _finemap_engine_python(
 
             # 2b. Exact mirror of C++ Chain::pair(): joint 2-SNP birth along strongest residual LD edge (pa[j], j)
             #     (escapes opposing-causal LD cancellation where marginal |z| is weak individually but joint L([k,j]) is huge!)
-            if len(g_cur) <= 2 and len(g_cur) + 2 <= int(Kmax) and it < n_burn:
+            if len(g_cur) <= 2 and len(g_cur) + 2 <= int(Kmax) and it < burn_c:
                 d0 = datas[0]
                 pa_s = np.maximum(d0.pa, 0)
                 raw_ed = d0.z0 - d0.re * d0.z0[pa_s]
@@ -2010,8 +2034,8 @@ def _finemap_engine_python(
 
             if keep:
                 total_kept += 1
-                Kh[min(len(g_cur), 32)] += 1.0
-                if g_cur and ((it - n_burn) % max(n_rounds * n_samp // 4, 1) == 0):
+                Kh[len(g_cur)] += 1.0
+                if g_cur and ((it - burn_c) % max(n_rounds * n_samp // 4, 1) == 0):
                     sampled_gs.append(list(g_cur))
                 l_sw = sum(td.L_cur for td in datas)
                 elbo_acc += l_sw
@@ -2049,7 +2073,7 @@ def _finemap_engine_python(
     pip_e = np.clip(even(pip)[back] / T, 0.0, 1.0)
     act_e = np.clip(even(act)[:, back] / T, 0.0, 1.0)
     beta_e = (even(beta_acc)[:, back] / T) * sign[back][None, :]
-    K_post = Kh / T
+    K_post = _signal_counts(Kh / T)
     a_mean = a_acc / T
     phi_mean = phi_acc / T
     nug_mean = nug_acc / T
@@ -2286,7 +2310,7 @@ def finemap_engine(
     coverage: float = 0.95,
     background=None,
     prior_weights=None,
-    Kmax: int = 12,
+    Kmax: int | None = None,
     v: float = 100.0,
     pu: float = 0.01,
     s2: float = 5.0,
@@ -2312,8 +2336,6 @@ def finemap_engine(
     nD = len(Z)
     if nD < 1:
         raise ValueError("At least 1 cohort is required")
-    if nD > 16:
-        raise ValueError(f"At most 16 cohorts are supported per locus; received {nD}.")
     p = len(Z[0])
     if p < 1:
         raise ValueError("At least 1 variant is required")
@@ -2326,6 +2348,11 @@ def finemap_engine(
         pw_arr = _f(prior_weights)
         if pw_arr.ndim != 1 or len(pw_arr) != p or not np.all(np.isfinite(pw_arr)) or np.any(pw_arr <= 0.0):
             raise ValueError("prior_weights must be finite and strictly positive, one per variant")
+
+    if Kmax is not None and int(Kmax) < 1:
+        raise ValueError(f"max_signals must be at least 1, or None for no limit, got {Kmax}")
+    # No limit by default: the prior and the data settle how many signals a region holds. A location holds one signal, so p is never exceeded.
+    k_cap = max(p, 12) if Kmax is None else int(Kmax)
 
     refs = [r if isinstance(r, Reference) else Reference(r, p) for r in (R if several else [R])]
     if len(refs) != nD:
@@ -2419,7 +2446,7 @@ def finemap_engine(
     if not use_nat:
         return _finemap_engine_python(
             Z, refs, S, own, grounds, gone, q, several, float(coverage),
-            pw_arr, int(Kmax), float(v), float(pu), float(s2), float(eps),
+            pw_arr, k_cap, float(v), float(pu), float(s2), float(eps),
             rate, order, back, sign, dup_group, sym_group,
             A_grid, E_grid, U_grid, l_ae, l_u,
             int(chains), int(burn), int(block), int(min_rounds), int(max_rounds), int(seed),
@@ -2478,7 +2505,7 @@ def finemap_engine(
             ch = L.causal_block_chain(
                 in_arr, g_arr, nD, ctypes.byref(m_c),
                 _d(lp_p) if pw_arr is not None else _D(),
-                float(rate or 0.0), int(Kmax), 1000 * int(seed) + c_i,
+                float(rate or 0.0), k_cap, 1000 * int(seed) + c_i,
             )
             if not ch:
                 raise RuntimeError("Native causal_block_chain allocation failed")
@@ -2489,12 +2516,13 @@ def finemap_engine(
         act = np.zeros((nD, p), dtype=np.float64)
         beta_sum = np.zeros((nD, p), dtype=np.float64)
         elbo_sum = np.zeros(1, dtype=np.float64)
-        Kh = np.zeros(33, dtype=np.float64)
+        Kh = np.zeros(k_cap + 1, dtype=np.float64)
         info = np.zeros((nD, 4), dtype=np.float64)
         flags = np.zeros((nD, 2, p), dtype=np.float64)
         err = np.zeros((nD, len(E_grid)), dtype=np.float64)
 
-        L.causal_block_start((_V * int(chains))(*state), int(chains), int(starts[0]), int(starts[1]))
+        n_thr = 0 if n_threads is None else int(n_threads)
+        L.causal_block_start((_V * int(chains))(*state), int(chains), int(starts[0]), int(starts[1]), n_thr)
 
         _STOP_LEVEL = 0.95
         _n_ch = len(state)
@@ -2566,11 +2594,11 @@ def finemap_engine(
         beta_sum = even(beta_sum)
 
         unknown = any(g != 0.0 for g in grounds)
-        odds, bg_prob, real, withheld = float("inf"), 0.0, np.ones(34, dtype=np.float64), []
+        odds, bg_prob, real, withheld = float("inf"), 0.0, np.ones(k_cap + 2, dtype=np.float64), []
         if unknown and Kh[0] < T:
             e_b, l_b, f_b = _f(err / T), _f(info / T), _f(flags / T)
-            o_b, share_v, count_v = np.zeros(33, dtype=np.float64), np.zeros(p, dtype=np.float64), np.zeros(p, dtype=np.float64)
-            L.causal_block_support((_V * int(chains))(*state), int(chains), _d(e_b), _d(l_b), _d(f_b), _d(o_b), _d(share_v), _d(count_v))
+            o_b, share_v, count_v = np.zeros(k_cap + 1, dtype=np.float64), np.zeros(p, dtype=np.float64), np.zeros(p, dtype=np.float64)
+            L.causal_block_support((_V * int(chains))(*state), int(chains), _d(e_b), _d(l_b), _d(f_b), k_cap, _d(o_b), _d(share_v), _d(count_v), n_thr)
             real = np.r_[1.0, 1.0 / (1.0 + np.exp(np.clip(-o_b[1:], -700.0, 700.0))), 0.0]
             bg_prob, odds = float(1.0 - real[1]), float(o_b[1])
             held = lambda A_mat: np.where(A_mat @ count_v > 0, (A_mat @ share_v) / np.maximum(A_mat @ count_v, 1e-300), real[1])
@@ -2596,7 +2624,7 @@ def finemap_engine(
     act_out = np.clip(act[:, back] / T, 0.0, 1.0)
     beta_out = (beta_sum[:, back] / T) * sign[back][None, :]
     flags_e = even(flags.reshape(-1, p)).reshape(nD, 2, p)[:, :, back] / T
-    K_post = np.maximum(-np.diff(np.r_[np.cumsum(Kh[::-1])[::-1] / T, 0.0] * real), 0.0)[: Kmax + 1]
+    K_post = _signal_counts(np.maximum(-np.diff(np.r_[np.cumsum(Kh[::-1])[::-1] / T, 0.0] * real), 0.0))
     if K_post.sum() > 0:
         K_post = K_post / K_post.sum()
     sets_out = [{**s, "location": s["location"][back]} for s in sets]
@@ -2764,7 +2792,7 @@ def colocalize_engine(
     p12_frac: float | None = None,
     share: float = 0.1,
     rho_overlap: float | None = None,
-    Kmax: int = 12,
+    Kmax: int | None = None,
     coverage: float = 0.95,
     prior_weights: np.ndarray | None = None,
     seed: int = 1,
