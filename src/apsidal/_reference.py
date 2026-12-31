@@ -289,10 +289,10 @@ def subsets(x):
     return float(m), np.array([sum(exp(y - m) for y, c in zip(l, S) if d in c) for d in range(n)])
 
 
-def evidence(z, R, g, post, a, nug, grid, ground=None, people=None, s2=5.0, v=100.0, pu=0.01, eps=1e-5, phi=0.0, own=None, gap=None):
+def evidence(z, R, g, post, a, nug, grid, ground=None, s2=5.0, v=100.0, pu=0.01, eps=1e-5, phi=0.0, own=None, gap=None):
     """log evidence of the first m = 0 .. K signals of g in a region that may also hold a polygenic background: exact eigenvectors,
     explicit matrices. post: posterior of the LD-error level (grid); a, phi, nug: mean levels; ground: variance of the background per
-    variant, if known; people: size of the study, if the background is not known; own: noise of its own of every variant; gap: variants
+    variant, if known; own: noise of its own of every variant; gap: variants
     that were not measured, filled(): they can carry signals, but leading directions and background are those of the measured ones"""
     p, g, K = len(z), np.asarray(g, int), len(g)
     own = np.zeros(p) if own is None else np.asarray(own, float)
@@ -302,8 +302,6 @@ def evidence(z, R, g, post, a, nug, grid, ground=None, people=None, s2=5.0, v=10
     p = len(seen)
     lb = float((lam**2).sum() / p)
     sizes = (0, 0.1, 0.2, 0.5, 1, 2, 4, 8, 15, 30) if ground is None else (ground * lb,)
-    if people:  # not known, but not above what a heritability h2 ~ Beta(1, 5) of this many people gives
-        sizes = [people / 1e7 * lb * (1 - (1 - (i + 0.5) / 10) ** 0.2) for i in range(10)]
     keep = lam >= lb / max(30, *sizes)
     lam, U = lam[keep], U[:, keep]
     G, R2, zg, og = R[np.ix_(g, g)], R[np.ix_(g, seen)] @ R[np.ix_(seen, g)], z[g], own[g]
@@ -344,7 +342,8 @@ def evidence(z, R, g, post, a, nug, grid, ground=None, people=None, s2=5.0, v=10
             if m:
                 N = G[:m, :m] + c / lb * R2[:m, :m] + np.diag(og[:m])
                 M = N + G[:m, :m] @ np.diag(d) @ G[:m, :m]
-                e = e - 0.5 * (d * (G[:m, :m] @ np.linalg.solve(M, zg[:m])) ** 2).sum() + 0.5 * np.log(v[:m] / d).sum()  # - l' V^-1 l / 2
+                left = zg[:m] - G[:m, :m] @ b  # what the effects b leave: the marginal density over that at b, whatever b is
+                e = e + 0.5 * (left @ np.linalg.solve(N, left) - zg[:m] @ np.linalg.solve(M, zg[:m])) + 0.5 * np.log(v[:m] / d).sum()
                 e = e - 0.5 * (np.linalg.slogdet(M)[1] - np.linalg.slogdet(N)[1])
             level.append(e + 0.5 * (y @ y - r @ r) + fine + np.log(post + 1e-300))
         out.append(float(logsum(np.array(level).ravel())))

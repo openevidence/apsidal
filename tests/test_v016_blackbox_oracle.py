@@ -194,8 +194,9 @@ def test_oracle_3_nested_cohort_ld_preservation_and_valid_moments() -> None:
     assert abs(float(res_2c.beta_mean[6]) - 8.0) < 2.0, f"Naive marginal beta_mean[6]={res_2c.beta_mean[6]} (expected ~8.0, not ~15.2!)"
     assert np.isfinite(res_2c.elbo), f"Non-finite elbo: {res_2c.elbo}"
     assert np.all(np.isfinite(res_2c.lbf)), f"Non-finite lbf: {res_2c.lbf}"
-    # tau2_inf must be a variance (>=0, 0.0 on clean sparse locus), NEVER a probability copied from raw['background']!
-    assert float(res_2c.tau2_inf) == 0.0
+    # tau2_inf is a variance: that of the background if it was given, otherwise not known, and never a probability or a made-up 0
+    assert np.isnan(res_2c.tau2_inf) and res_2c.diagnostics["background_var"] is None
+    assert apsidal.finemap(z_2c, R2c, background=0.3, seed=7).tau2_inf == 0.3
     assert "background_prob" in res_2c.diagnostics
 
 

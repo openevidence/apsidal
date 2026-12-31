@@ -100,6 +100,7 @@ def read_plink(prefix: str | os.PathLike[str]) -> dict[str, Any]:
     codes[:, 2::4] = (arr >> 4) & 0x03
     codes[:, 3::4] = (arr >> 6) & 0x03
     X = lut[codes[:, :n]].T.copy()  # (n, p) float64
+    _add_frequencies(variants, X, np.full(p, 2.0))
     return {
         "X": X,
         "variants": variants,
@@ -107,6 +108,15 @@ def read_plink(prefix: str | os.PathLike[str]) -> dict[str, Any]:
         "samples": samples,
         "sample_ids": [s["iid"] for s in samples],
     }
+
+
+def _add_frequencies(variants: list[dict[str, Any]], X: np.ndarray, ploidy: np.ndarray) -> None:
+    """Frequency of the counted allele (alt) of every variant, NaN if no genotype is known: needed to tell the strand of A/T and C/G variants."""
+    known = np.isfinite(X)
+    total = np.sum(known * ploidy, axis=0)
+    share = np.sum(np.where(known, X, 0.0), axis=0) / np.where(total > 0, total, np.nan)
+    for v, s in zip(variants, share):
+        v["eaf"] = float(s)
 
 
 def read_bcor(path: str | os.PathLike[str]) -> dict[str, Any]:
@@ -207,6 +217,7 @@ def read_vcf(path: str | os.PathLike[str]) -> dict[str, Any]:
     samples: list[str] = []
     variants: list[dict[str, Any]] = []
     cols: list[np.ndarray] = []
+    ploidy: list[np.ndarray] = []
 
     with _open_text(path) as fh:
         for ln in fh:
@@ -228,8 +239,11 @@ def read_vcf(path: str | os.PathLike[str]) -> dict[str, Any]:
             gt_idx = fmt_keys.index("GT") if "GT" in fmt_keys else -1
             n_s = len(parts) - 9
             vals = np.full(n_s, np.nan, dtype=np.float64)
+            copies = np.full(n_s, 2.0)
             for i, cell in enumerate(parts[9:]):
                 sub = cell.split(":")
+                if 0 <= gt_idx < len(sub):
+                    copies[i] = 1.0 + sub[gt_idx].count("|") + sub[gt_idx].count("/")
                 if ds_idx >= 0 and ds_idx < len(sub) and sub[ds_idx] not in (".", ""):
                     try:
                         vals[i] = float(sub[ds_idx])
@@ -255,8 +269,11 @@ def read_vcf(path: str | os.PathLike[str]) -> dict[str, Any]:
                 "alt": alt.upper(),
             })
             cols.append(vals)
+            ploidy.append(copies)
 
     X = np.column_stack(cols) if cols else np.zeros((len(samples), 0), dtype=np.float64)
+    if cols:
+        _add_frequencies(variants, X, np.column_stack(ploidy))
     return {
         "X": X,
         "variants": variants,
@@ -267,8 +284,8 @@ def read_vcf(path: str | os.PathLike[str]) -> dict[str, Any]:
 
 _SS_ALIASES = {
     "chr": ("chr", "#chr", "chrom", "#chrom", "chromosome"),
-    "pos": ("pos", "bp", "position", "base_pair_location", "pos_b38", "pos_b37", "genpos"),  # genpos last: in BOLT-LMM it is the genetic position
-    "rsid": ("rsid", "snp", "id", "variant", "variant_id", "markername", "markerid", "snpid", "rs_id", "rsids"),
+    "pos": ("pos", "bp", "ps", "position", "base_pair_location", "pos_b38", "pos_b37", "genpos"),  # genpos last: in BOLT-LMM it is the genetic position
+    "rsid": ("rsid", "rs", "snp", "id", "variant", "variant_id", "markername", "markerid", "snpid", "rs_id", "rsids"),
     "ref": ("ref", "a2", "nea", "oa", "other_allele", "allele0", "allele2", "non_effect_allele", "ref_allele"),
     "alt": ("alt", "a1", "ea", "effect_allele", "allele1", "alt_allele"),
     "beta": ("beta", "b", "effect", "slope", "log_odds"),
@@ -401,10 +418,10 @@ def _match_allele_sign(
     if _is_palindromic(r2, a2):
         if {r1, a1} != {r2, a2}:
             return None
-        # Disambiguate palindromic A/T or C/G via EAF when available and away from 0.5!
+        # The strand of A/T and C/G variants shows only in the frequencies, if both are known and away from 0.5
         ss_ok = eaf_ss is not None and math.isfinite(eaf_ss)
         ld_ok = eaf_ld is not None and math.isfinite(eaf_ld)
-        if (ss_ok and abs(eaf_ss - 0.5) < palindromic_eaf_tol) or (ld_ok and abs(eaf_ld - 0.5) < palindromic_eaf_tol):
+        if ss_ok and (abs(eaf_ss - 0.5) < palindromic_eaf_tol or (ld_ok and abs(eaf_ld - 0.5) < palindromic_eaf_tol)):
             return None
         if ss_ok and ld_ok:
             d_same = abs(eaf_ss - eaf_ld)
@@ -495,6 +512,10 @@ def harmonize_sumstats_ld(
             kept_ss.append(idx_s)
             signs.append(sgn)
 
+    if len(ss_vars) and len(ld_variants) and not kept_ld:
+        raise ValueError(
+            "no variant of the summary statistics matches the LD panel; check that both use the same genome build, chromosome or variant names, and alleles"
+        )
     ks = np.array(kept_ss, dtype=np.int64)
     kl = np.array(kept_ld, dtype=np.int64)
     sg = np.array(signs, dtype=np.int8)

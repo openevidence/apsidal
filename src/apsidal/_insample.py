@@ -16,7 +16,7 @@ import ctypes
 from collections import OrderedDict
 import math
 import os
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 from scipy.linalg import solve_triangular
@@ -25,7 +25,7 @@ from scipy.linalg.lapack import dpstrf, dtrtri
 from ._native import get_library
 from ._pbx import PbxReader, is_pbx_source, read_pbx_expression, validate_pbx_genotype_alignment
 from ._types import FineMapResult
-from ._spectral import validate_runtime_args
+from ._spectral import FactoredLD, _OneBlasThread, standard_errors, validate_runtime_args
 
 _DEFAULT_SIZES: tuple[float, ...] = (4.0, 16.0, 64.0, 256.0)
 _DEFAULT_HEAT: tuple[float, ...] = (1.0, 0.7, 0.45)
@@ -1387,7 +1387,7 @@ def _rank1_unit_noise_result(
 
 def finemap_insample(
     z: np.ndarray,
-    R: np.ndarray | Panel,
+    R: np.ndarray | FactoredLD | Panel,
     *,
     panel_n: float | str | None = None,
     classes: np.ndarray | None = None,
@@ -1395,6 +1395,7 @@ def finemap_insample(
     coverage: float = 0.95,
     min_purity: float = 0.5,
     tol: float = 0.02,
+    se: np.ndarray | None = None,
     seed: int = 1,
     device: str | None = None,
     backend: str | None = None,
@@ -1406,7 +1407,49 @@ def finemap_insample(
     Scope: Designed strictly for exact in-sample LD (``panel_n=None``) or un-regularized same-population
     external LD panels (``panel_n=<n_ref>`` or ``panel_n="auto"``, denoised via Ledoit-Wolf 2020 ``Panel(R)``).
     For cross-ancestry, mismatched, or allele-flipped external LD panels, use ``apsidal.finemap()``.
+
+    ``R`` may be ``FactoredLD(X)``: the result is that of the correlation matrix of ``X``.
+    ``se``: standard errors per allele. The result keeps them, for exports with effects per allele.
     """
+    with _OneBlasThread():  # so that the result does not depend on the number of BLAS threads
+        res = _fit_insample(
+            z, _correlations(R, np.size(z)) if isinstance(R, FactoredLD) else R, panel_n=panel_n, classes=classes, tables=tables,
+            coverage=coverage, min_purity=min_purity, tol=tol, seed=seed, device=device, backend=backend, n_threads=n_threads, **kw,
+        )
+    if se is not None:
+        res.se = standard_errors([se], np.ones((1, len(res.pip)), dtype=bool))
+    return res
+
+
+def _correlations(R: FactoredLD, p: int) -> np.ndarray:
+    """The matrix behind factored LD. Variants that do not vary have zeros, also on the diagonal."""
+    X = np.asarray(R.X, dtype=np.float64)
+    if X.ndim != 2 or X.shape[1] != p or not np.all(np.isfinite(X)):
+        raise ValueError(f"FactoredLD must hold finite numbers for {p} variants, got shape {X.shape}")
+    size = np.sqrt(np.mean(X * X, axis=0))
+    some = size > 1e-6
+    X = np.where(some, X / np.where(some, size, 1.0), 0.0)
+    out = X.T @ X / len(X)
+    np.fill_diagonal(out, some.astype(np.float64))
+    return out
+
+
+def _fit_insample(
+    z: np.ndarray,
+    R: np.ndarray | Panel,
+    *,
+    panel_n: float | str | None,
+    classes: np.ndarray | None,
+    tables: dict[str, Any] | None,
+    coverage: float,
+    min_purity: float,
+    tol: float,
+    seed: int,
+    device: str | None,
+    backend: str | None,
+    n_threads: int | None,
+    **kw: Any,
+) -> FineMapResult:
     _, be, nt = validate_runtime_args(device, backend, n_threads)
     z_a = np.asarray(z, dtype=np.float64).ravel()
     p = len(z_a)
@@ -2041,7 +2084,7 @@ def finemap_qtl_batch(
     return parallel_map_loci(_one, ys, nt)
 
 
-_LOCUS_FIELDS = ("z", "R", "panel_n", "classes", "tables", "coverage", "min_purity", "tol", "seed")
+_LOCUS_FIELDS = ("z", "R", "panel_n", "classes", "tables", "coverage", "min_purity", "tol", "se", "seed")
 
 
 def finemap_insample_batch(

@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.21.0] - 2026-12-31
+
+### Added
+- **`FactoredLD(X)` in `finemap_insample()`**, also with `panel_n`: the result is that of the matrix, to within rounding.
+- **Withheld sets:** `finemap()` returns the sets that are more probably part of a polygenic background as `withheld_credible_sets`, each with its `support`. Before, only their number was given.
+- **Standard errors in `finemap_insample()`** (`se`), kept for exports with effects per allele.
+- **Prebuilt wheels** for Linux (x86-64, glibc 2.28 or newer) and macOS 15 or newer (Apple silicon), so that no compiler is needed there.
+- **Allele frequencies of PLINK and VCF panels** (`eaf`): A/T and C/G variants are now matched by frequency if the study has frequencies too. GEMMA files are read.
+
+### Fixed
+- **The check against a polygenic background** in `finemap()` weighed the uncertainty of the effects slightly wrongly. It is now exact and keeps more true signals, above all with panels of mixed ancestry.
+- **`coloc()` evidence (`lbf5`) no longer depends on `share` and `p1_per_snp`.** Results with the default priors do not change.
+- **`background_var` and `tau2_inf`** are `None` and NaN when the background was not given. They used to be 0, as if it had been estimated.
+- **Summary statistics without any variant in common with the panel** are an error that says so.
+- **Arguments of the wrong length** (`variant_ids`, `prior_weights`, `annotations`, `n`, `af`) are an error in `finemap()` also when some variants are missing.
+
+### Changed
+- **Factored LD of large regions** is read in tiles without building intermediate matrices. Results are the same to within rounding.
+- **`finemap_insample()` does its linear algebra on one BLAS thread,** so that results do not depend on the number of threads.
+
 ## [0.20.1] - 2026-12-30
 
 ### Fixed

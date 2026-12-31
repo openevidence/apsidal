@@ -500,8 +500,7 @@ enum { CLEAN = 0, FLIP = 1, OUTLIER = 2 };
 // others say something about it (Gap)
 enum { KNOWN = 0, UNSEEN = 1, ABSENT = 2, FILLED = 3 };
 // one data set. z: z-scores on the scale of the full sample; own: noise a variant has because it was measured in fewer people,
-// N/n - 1; link, parent, visit: spanning tree; ground: variance per variant of a polygenic background (-1: not
-// known; -1 - n / M: not known, n people, M variants in the genome);
+// N/n - 1; link, parent, visit: spanning tree; ground: variance per variant of a polygenic background (-1: not known);
 // r2bar: mean r^2 between variants
 struct Input {
   const Ref *R, *R2;
@@ -2496,14 +2495,46 @@ struct Tile {
       : n((int)C_.size()), core(core_), C(std::move(C_)) {
     // representatives: the variant with the largest residual LD score, again and again. Their residual LD rows, made orthonormal,
     // are the basis Q; one product with R per representative updates all LD scores and gives R Q as well
-    vector<D> R((size_t)n * n), rest(n), score(n), Q, RQ, v(n), w(n);
     const Ref& rf = x.ld.f;
-    if (!rf.R && !rf.ptr && !rf.Xo.empty() && rf.Yo.empty()) {
-      const int m_ref = rf.n;
-      vector<D> Xc((size_t)n * m_ref);
+    const int m_ref = rf.n;
+    bool use_mf = (!rf.R && !rf.ptr && !rf.Xo.empty() && rf.Yo.empty() && m_ref > 0 && m_ref * 2 < n);
+    vector<D> Xc, x_diag;
+    if (use_mf) {
+      Xc.resize((size_t)n * m_ref);
+      x_diag.resize(n);
       for (int i = 0; i < n; i++) {
         const D* src = rf.Xo.data() + (size_t)C[i] * m_ref;
         std::copy(src, src + m_ref, Xc.data() + (size_t)i * m_ref);
+        x_diag[i] = dot(src, src, m_ref);
+        // Only run matrix-free when row norms <= 1 + 1e-6 so Cauchy-Schwarz guarantees |dot| <= 1 (`rf.fix` is identity!)
+        if (x_diag[i] > 1.0 + 1e-6) { use_mf = false; Xc.clear(); x_diag.clear(); break; }
+      }
+    }
+    vector<D> R(use_mf ? 0 : (size_t)n * n), rest(n), score(n), Q, RQ, v(n), w(n), tmp_m(use_mf ? m_ref : 0);
+    if (use_mf) {
+      vector<D> G_m((size_t)m_ref * m_ref, 0.0);
+      for (int i = 0; i < n; i++) {
+        const D* xi = Xc.data() + (size_t)i * m_ref;
+        for (int a = 0; a < m_ref; a++) {
+          const D xa = xi[a];
+          D* ga = G_m.data() + (size_t)a * m_ref;
+          for (int b_ = 0; b_ <= a; b_++) ga[b_] += xa * xi[b_];
+        }
+      }
+      for (int a = 0; a < m_ref; a++)
+        for (int b_ = 0; b_ < a; b_++) G_m[(size_t)b_ * m_ref + a] = G_m[(size_t)a * m_ref + b_];
+      for (int i = 0; i < n; i++) {
+        const D* xi = Xc.data() + (size_t)i * m_ref;
+        D sc = 0;
+        for (int a = 0; a < m_ref; a++) sc += xi[a] * dot(&G_m[(size_t)a * m_ref], xi, m_ref);
+        rest[i] = rf.one ? 1.0 : rf.fix(x_diag[i]);
+        score[i] = sc + (rf.one ? (1.0 - x_diag[i] * x_diag[i]) : 0.0);
+      }
+    } else if (!rf.R && !rf.ptr && !rf.Xo.empty() && rf.Yo.empty()) {
+      vector<D> Xc_d((size_t)n * m_ref);
+      for (int i = 0; i < n; i++) {
+        const D* src = rf.Xo.data() + (size_t)C[i] * m_ref;
+        std::copy(src, src + m_ref, Xc_d.data() + (size_t)i * m_ref);
       }
       constexpr int JB = 64;
       for (int i0 = 0; i0 < n; i0 += 4) {
@@ -2511,13 +2542,13 @@ struct Tile {
         for (int j0 = 0; j0 <= i0; j0 += JB) {
           const int j_end = std::min(j0 + JB, n);
           if (i_end - i0 == 4) {
-            const D* a0 = Xc.data() + (size_t)(i0 + 0) * m_ref;
-            const D* a1 = Xc.data() + (size_t)(i0 + 1) * m_ref;
-            const D* a2 = Xc.data() + (size_t)(i0 + 2) * m_ref;
-            const D* a3 = Xc.data() + (size_t)(i0 + 3) * m_ref;
+            const D* a0 = Xc_d.data() + (size_t)(i0 + 0) * m_ref;
+            const D* a1 = Xc_d.data() + (size_t)(i0 + 1) * m_ref;
+            const D* a2 = Xc_d.data() + (size_t)(i0 + 2) * m_ref;
+            const D* a3 = Xc_d.data() + (size_t)(i0 + 3) * m_ref;
             const int j_lim = std::min(j_end, i0 + 4);
             for (int j = j0; j < j_lim; j++) {
-              const D* b = Xc.data() + (size_t)j * m_ref;
+              const D* b = Xc_d.data() + (size_t)j * m_ref;
               D s0 = 0, s1 = 0, s2 = 0, s3 = 0;
 #if defined(_OPENMP) && !defined(__clang__)
 #pragma omp simd reduction(+ : s0, s1, s2, s3)
@@ -2533,10 +2564,10 @@ struct Tile {
             }
           } else {
             for (int i = i0; i < i_end; i++) {
-              const D* ai = Xc.data() + (size_t)i * m_ref;
+              const D* ai = Xc_d.data() + (size_t)i * m_ref;
               const int j_lim = std::min(j_end, i + 1);
               for (int j = j0; j < j_lim; j++) {
-                const D* bj = Xc.data() + (size_t)j * m_ref;
+                const D* bj = Xc_d.data() + (size_t)j * m_ref;
                 D s_ = 0;
 #if defined(_OPENMP) && !defined(__clang__)
 #pragma omp simd reduction(+ : s_)
@@ -2553,9 +2584,11 @@ struct Tile {
       for (int i = 0; i < n; i++)
         for (int j = 0; j <= i; j++) R[(size_t)i * n + j] = R[(size_t)j * n + i] = x.ld.f.at(C[i], C[j]);
     }
-    for (int i = 0; i < n; i++) {
-      rest[i] = R[(size_t)i * n + i];
-      score[i] = dot(&R[(size_t)i * n], &R[(size_t)i * n], n);
+    if (!use_mf) {
+      for (int i = 0; i < n; i++) {
+        rest[i] = R[(size_t)i * n + i];
+        score[i] = dot(&R[(size_t)i * n], &R[(size_t)i * n], n);
+      }
     }
     vector<D> P; // residual LD rows of the representatives: R = P'P + what is left
     int k = 0;
@@ -2568,11 +2601,28 @@ struct Tile {
           b = i;
         }
       if (b < 0) break;
-      const D* r = &R[(size_t)b * n];
-      std::copy(r, r + n, v.begin());
+      if (use_mf) {
+        const D* xb = Xc.data() + (size_t)b * m_ref;
+        for (int i = 0; i < n; i++)
+          v[i] = (i == b && rf.one) ? 1.0 : dot(Xc.data() + (size_t)i * m_ref, xb, m_ref);
+      } else {
+        const D* r = &R[(size_t)b * n];
+        std::copy(r, r + n, v.begin());
+      }
       for (int a = 0; a < k; a++) add(v, -P[(size_t)a * n + b], &P[(size_t)a * n]);
-      for (D& y : v) y /= std::sqrt(rest[b]);
-      for (int i = 0; i < n; i++) w[i] = dot(&R[(size_t)i * n], v.data(), n);
+      for (D& y_v : v) y_v /= std::sqrt(rest[b]);
+      if (use_mf) {
+        std::fill(tmp_m.begin(), tmp_m.end(), 0.0);
+        for (int i = 0; i < n; i++) {
+          const D vi = v[i];
+          const D* xi = Xc.data() + (size_t)i * m_ref;
+          for (int k_ = 0; k_ < m_ref; k_++) tmp_m[k_] += vi * xi[k_];
+        }
+        for (int i = 0; i < n; i++)
+          w[i] = dot(Xc.data() + (size_t)i * m_ref, tmp_m.data(), m_ref) + (rf.one ? (1.0 - x_diag[i]) * v[i] : 0.0);
+      } else {
+        for (int i = 0; i < n; i++) w[i] = dot(&R[(size_t)i * n], v.data(), n);
+      }
       vector<D> q(v), Rq(w), left(w);
       for (int a = 0; a < k; a++) add(left, -dot(&P[(size_t)a * n], v.data(), n), &P[(size_t)a * n]);
       const D vv = dot(v.data(), v.data(), n);
@@ -2627,9 +2677,8 @@ struct Bulk {
   vector<Tile> tiles;
   D dirs = 0, noise, phi; // number of independent directions of the region; noise of its own at every variant; LD error
   static constexpr D CORE = 16, HALO = 8;
-  // sizes of the background in units of the noise at an average variant, equally likely; if its size is known, that one. If the
-  // number of people n is known, the size is n h2 / M per variant and unit of LD score, h2 a priori Beta(1, 5): no background can
-  // explain more than the heritability of a trait
+  // sizes of the background in units of the noise at an average variant, equally likely; if its size is known, that one. The number of
+  // people sets no limit to them: a region may hold far more background than an average one of the genome
   static constexpr int NW = 10;
   D size[NW] = {0, .1, .2, .5, 1, 2, 4, 8, 15, 30}, largest = 30;
   // one signal as the leading directions of every tile see it: loading F, its core part Fc, shape S of the LD error; empty where
@@ -2861,7 +2910,7 @@ struct Bulk {
     if (err < 0) return false;
     for (int m = 0; m <= K; m++) {
       T[m] = 0;
-      if (m && (!fit(g, m, err, R, u, b(m), v) || !at_signals(g, m, K, R, u, v, &Q[(size_t)m * NW]))) return false;
+      if (m && (!fit(g, m, err, R, u, b(m), v) || !at_signals(g, m, K, R, u, b(m), v, &Q[(size_t)m * NW]))) return false;
       for (int a = 0; a < m; a++)
         for (int c = 0; c < m; c++) T[m] += b(m)[a] * R[a * m + c] * b(m)[c];
       step[m] = T[m] > 0 ? (int)std::floor(64 * xlog(T[m]) + 0.5) : -1000000; // to 1.5%, so that quiet tiles are done once
@@ -3007,16 +3056,17 @@ struct Bulk {
       }
     }
   }
-  // Marginal evidence of the signals = what their most probable effects l explain (the rest of evidence()) - l' V^-1 l / 2 - log |M| / |N| / 2,
-  // N the noise of sampling and background at the signals, M = N + R V R: here the last two, for every background size. l = V R M^-1 u.
+  // Marginal evidence of the signals = what the effects b explain (the rest of evidence()) + q'N^-1 q / 2 - u'M^-1 u / 2 - log |M| / |N| / 2,
+  // q = u - R b, N the noise of sampling and background at the signals, M = N + R V R: here all but the first, for every background
+  // size. This holds for any b, also where the most probable effects under this background are others
   // The first K of all signals for which squares() was called
-  bool at_signals(const int* g, int K, int all, const D* R, const D* u, const D* v, D* Q) {
+  bool at_signals(const int* g, int K, int all, const D* R, const D* u, const D* b, const D* v, D* Q) {
     const size_t KK = (size_t)K * K;
-    D *N = sigR(4 * KK + K), *M = N + KK, *I = M + KK, *A = I + KK, *work = A + KK, tail = 0;
+    D *N = sigR(4 * KK + K), *M = N + KK, *A = M + KK, *work = A + KK, tail = 0;
     for (int a = 0; a < K; a++) tail += 0.5 * xlog(x.pv[g[a]] / v[a]);
     for (int i = 0; i < NW; i++) {
       const D w = size[i] * dirs / most((D)known, 1);
-      D q1, q2, d1, d2, q = 0;
+      D q1, q2, d1, d2;
       for (int a = 0; a < K; a++)
         for (int c = 0; c < K; c++) {
           N[a * K + c] = M[a * K + c] = x.nest
@@ -3024,15 +3074,12 @@ struct Bulk {
               : R[a * K + c] + w * R2[(size_t)a * all + c] + (a == c ? x.own[g[a]] : 0);
           for (int e = 0; e < K; e++) M[a * K + c] += R[a * K + e] * v[e] * R[e * K + c];
         }
-      std::copy(M, M + KK, A);
-      if (!normal(K, N, u, q1, d1, work) || !normal(K, M, u, q2, d2, work) || !invert(K, A, I)) return false;
-      for (int e = 0; e < K; e++) {
-        D y = 0;
-        for (int a = 0; a < K; a++)
-          for (int c = 0; c < K; c++) y += R[e * K + a] * I[a * K + c] * u[c];
-        q += v[e] * y * y;
+      for (int a = 0; a < K; a++) {
+        A[a] = u[a];
+        for (int c = 0; c < K; c++) A[a] -= R[a * K + c] * b[c];
       }
-      Q[i] = -0.5 * q - 0.5 * (d2 - d1) + tail;
+      if (!normal(K, N, A, q1, d1, work) || !normal(K, M, u, q2, d2, work)) return false;
+      Q[i] = 0.5 * (q1 - q2) - 0.5 * (d2 - d1) + tail;
     }
     return true;
   }

@@ -46,6 +46,8 @@ class OptionalCppBuildExt(build_ext):
                 lflags.append("-fopenmp")
             elif use_simd:
                 cflags.append("-fopenmp-simd")
+            if sys.platform.startswith("linux") and _compiler_supports_flag(self.compiler, "-Wl,-s", link=True):
+                lflags.append("-Wl,-s")  # leave out the symbol table that only debuggers need
             ext.extra_compile_args = cflags
             ext.extra_link_args = lflags
         try:

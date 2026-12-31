@@ -52,6 +52,7 @@ class FineMapResult:
     diagnostics: dict[str, Any] = field(default_factory=dict)
     variant_ids: list[str] | None = None
     se: np.ndarray | None = None  # standard errors per allele, if known: effects here are on the z-score scale, times se they are per allele
+    withheld_credible_sets: list[dict[str, Any]] = field(default_factory=list)  # sets more probably part of a polygenic background than signals
 
     def _variant_id_list(self) -> list[str]:
         p = len(self.pip)

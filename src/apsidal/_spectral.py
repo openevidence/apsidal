@@ -11,7 +11,7 @@ import sys
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 import scipy.sparse as sp
@@ -4301,6 +4301,23 @@ def parallel_map_loci(fn: Any, items: list[Any], n_threads: int | None) -> list[
     if failed:
         raise min(failed, key=lambda e: e[0])[1]
     return out
+
+
+def standard_errors(se_list: Sequence[Any], seen: np.ndarray) -> np.ndarray:
+    """Factor from the mean effect over cohorts on the z-score scale to the effect per allele that they share: the harmonic mean of their
+    standard errors. NaN for a variant that a cohort lacks (not in seen) or has no standard error for: the mean effect is then not a
+    multiple of the shared one."""
+    if len(se_list) != len(seen):
+        raise ValueError(f"se_list has {len(se_list)} cohorts, z_list {len(seen)}")
+    total = np.zeros(seen.shape[1])
+    for s, ok in zip(se_list, seen):
+        v = np.asarray(s, dtype=np.float64)
+        if v.shape != ok.shape:
+            raise ValueError(f"se must be 1D of length {len(ok)}, got shape {v.shape}")
+        if np.any(v[ok] <= 0.0) or np.any(np.isinf(v[ok])):
+            raise ValueError("se must be finite and strictly positive")
+        total += 1.0 / np.where(ok, v, np.nan)
+    return len(seen) / total
 
 
 def item_arguments(item: dict[str, Any], accepted: tuple[str, ...], where: str) -> dict[str, Any]:

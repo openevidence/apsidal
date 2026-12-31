@@ -16,13 +16,13 @@ from ._engine import (
     Reference,
     colocalize_engine,
     finemap_engine,
-    normalized_coloc_priors,
 )
 from ._spectral import (
     FactoredLD,
     check_beta_scale,
     item_arguments,
     parallel_map_loci,
+    standard_errors,
     validate_optional_n,
     validate_runtime_args,
 )
@@ -82,23 +82,6 @@ def _observed(z: Any, beta: Any, se: Any, mask: Any = None, where: str = "") -> 
     if "z" in a:
         return np.where(seen, a["z"], np.nan), seen, False
     return np.where(seen, a["beta"] / np.where(seen, a["se"], 1.0), np.nan), seen, True
-
-
-def _standard_errors(se_list: Sequence[Any], seen: np.ndarray) -> np.ndarray:
-    """Factor from the mean effect over cohorts on the z-score scale to the effect per allele that they share: the harmonic mean of their
-    standard errors. NaN for a variant that a cohort lacks (not in seen) or has no standard error for: the mean effect is then not a
-    multiple of the shared one."""
-    if len(se_list) != len(seen):
-        raise ValueError(f"se_list has {len(se_list)} cohorts, z_list {len(seen)}")
-    total = np.zeros(seen.shape[1])
-    for s, ok in zip(se_list, seen):
-        v = np.asarray(s, dtype=np.float64)
-        if v.shape != ok.shape:
-            raise ValueError(f"se must be 1D of length {len(ok)}, got shape {v.shape}")
-        if np.any(v[ok] <= 0.0) or np.any(np.isinf(v[ok])):
-            raise ValueError("se must be finite and strictly positive")
-        total += 1.0 / np.where(ok, v, np.nan)
-    return len(seen) / total
 
 
 def _standardize_annotation_design(loci_A: list[np.ndarray]) -> tuple[list[np.ndarray], np.ndarray]:
@@ -359,8 +342,7 @@ def _engine_dict_to_result(
     noise = 1.0 + np.atleast_1d(np.asarray(a_val, dtype=np.float64)) + np.atleast_1d(np.asarray(nug_val, dtype=np.float64))
     alpha, mu, mu2, lbf, lbf_variable, sigma2 = _susie_ser_slots(sets, pi_vec, pip, cohorts, noise)
 
-    credible_sets = []
-    for l_idx, s in enumerate(sets):
+    def entry(s: dict[str, Any], log10bf: float | None) -> dict[str, Any]:
         ixs = [int(x) for x in s["indices"]]
         lead_j = int(s["lead"])
         min_r = float(s["purity"])
@@ -385,13 +367,18 @@ def _engine_dict_to_result(
             "min_abs_corr": min_r,
             "mean_abs_corr": mean_r,
             "median_abs_corr": med_r,
-            "cs_log10bf": float(lbf[l_idx] / math.log(10.0)),
             "size": len(ixs),
+            "support": float(s.get("support", 1.0)),
         }
+        if log10bf is not None:
+            cs_entry["cs_log10bf"] = log10bf
         if vids_list is not None:
             cs_entry["variant_ids"] = [vids_list[j] for j in ixs]
             cs_entry["lead_variant_id"] = vids_list[lead_j]
-        credible_sets.append(cs_entry)
+        return cs_entry
+
+    credible_sets = [entry(s, float(b / math.log(10.0))) for s, b in zip(sets, lbf)]
+    withheld = [entry(s, None) for s in raw.get("withheld", [])]
 
     flip = np.asarray(raw["flip"], dtype=np.float64)
     outlier = np.asarray(raw["outlier"], dtype=np.float64)
@@ -401,7 +388,7 @@ def _engine_dict_to_result(
     n_flagged_out = int(np.count_nonzero(out_1d > 0.5))
 
     s_mis = float(np.mean(phi_val)) if np.ndim(phi_val) else float(phi_val)
-    tau2_inf = float(raw.get("background_var", 0.0))
+    background_var = raw.get("background_var")
     elbo = float(raw.get("elbo", 0.0))
     if not math.isfinite(elbo):
         elbo = 0.0
@@ -413,10 +400,10 @@ def _engine_dict_to_result(
         "phi": float(phi_val) if np.ndim(phi_val) == 0 else [float(x) for x in phi_val],
         "nug": float(nug_val) if np.ndim(nug_val) == 0 else [float(x) for x in nug_val],
         "background_prob": float(raw["background"]),
-        "background_var": tau2_inf,
+        "background_var": background_var,
         "odds": float(raw["odds"]),
         "K_posterior": np.asarray(raw["K"], dtype=np.float64).tolist(),
-        "withheld_sets": len(raw.get("withheld", [])),
+        "withheld_sets": len(withheld),
         "coverage_target": float(coverage),
         "n_flagged_outlier": n_flagged_out,
         "n_flagged_flip": n_flagged_flip,
@@ -441,7 +428,7 @@ def _engine_dict_to_result(
         credible_sets=credible_sets,
         sigma2=sigma2,
         s_mismatch=s_mis,
-        tau2_inf=tau2_inf,
+        tau2_inf=math.nan if background_var is None else background_var,
         outlier_prob=out_1d,
         flip_prob=flip_1d,
         beta_mean=beta_mean,
@@ -452,6 +439,7 @@ def _engine_dict_to_result(
         diagnostics=diag,
         variant_ids=vids_list,
         se=se,
+        withheld_credible_sets=withheld,
     )
     res_obj._engine_raw = raw
     return res_obj
@@ -480,13 +468,19 @@ def finemap(
 
     Give z, or beta and se. se may also come with z: the result keeps it, for exports with effects per allele. The effects in the
     result itself are on the z-score scale.
+
+    Every credible set has a "support": the probability that it is a signal rather than part of a polygenic background. Sets with less
+    than one half are not among credible_sets; they are in withheld_credible_sets.
     """
     _, be, nt = validate_runtime_args(device, backend, n_threads)
     if R is None:
         raise ValueError("Reference LD panel R is required")
     z_raw, seen, from_beta_se = _observed(z, beta, se, mask)
     p = len(z_raw)
-    se_kept = None if se is None else _standard_errors([se], seen[None, :])
+    for name, values in (("variant_ids", variant_ids), ("prior_weights", prior_weights), ("annotations", annotations), ("n", n), ("af", af)):
+        if values is not None and np.ndim(values) > 0 and len(values) != p:
+            raise ValueError(f"{name} must have one entry for each of the {p} variants, got {len(values)}")
+    se_kept = None if se is None else standard_errors([se], seen[None, :])
     if not np.all(seen):
         idx_act = np.flatnonzero(seen)
         vids_full = [str(v) for v in variant_ids] if variant_ids is not None else None
@@ -522,18 +516,14 @@ def finemap(
         out_f = np.zeros(p, dtype=np.float64); out_f[idx_act] = sub_res.outlier_prob
         flp_f = np.zeros(p, dtype=np.float64); flp_f[idx_act] = sub_res.flip_prob
         pw_f = np.zeros(p, dtype=np.float64); pw_f[idx_act] = sub_res.prior_weights
-        cs_f = []
-        for cs in sub_res.credible_sets:
-            new_ix = [int(idx_act[j]) for j in cs["indices"]]
-            new_ld = int(idx_act[cs["lead"]])
-            cs_copy = dict(cs, indices=new_ix, variants=new_ix, lead=new_ld)
-            if vids_full is not None:
-                cs_copy["variant_ids"] = [vids_full[j] for j in new_ix]
-                cs_copy["lead_variant_id"] = vids_full[new_ld]
-            cs_f.append(cs_copy)
+        def in_full(cs: dict[str, Any]) -> dict[str, Any]:
+            ix = [int(idx_act[j]) for j in cs["indices"]]
+            return dict(cs, indices=ix, variants=ix, lead=int(idx_act[cs["lead"]]))
+
         return FineMapResult(
             pip=pip_f, alpha=al_f, mu=mu_f, mu2=mu2_f, lbf=sub_res.lbf.copy(), lbf_variable=lv_f,
-            credible_sets=cs_f, prior_weights=pw_f, beta_mean=bm_f, sigma2=sub_res.sigma2,
+            credible_sets=[in_full(cs) for cs in sub_res.credible_sets],
+            withheld_credible_sets=[in_full(cs) for cs in sub_res.withheld_credible_sets], prior_weights=pw_f, beta_mean=bm_f, sigma2=sub_res.sigma2,
             s_mismatch=sub_res.s_mismatch, tau2_inf=sub_res.tau2_inf, outlier_prob=out_f,
             flip_prob=flp_f, elbo=sub_res.elbo, converged=sub_res.converged, n_iter=sub_res.n_iter,
             diagnostics={**sub_res.diagnostics, "n_masked": int(p - len(idx_act))},
@@ -919,7 +909,7 @@ def finemap_multi_ancestry(
         cohorts=[
             (Z_proc[i], R_clean_list[i], raw["beta_by_data"][i] if "beta_by_data" in raw else raw["beta_mean"]) for i in active_c
         ],  # no R_obj: purity stays the best of all panels, whatever the order of the cohorts
-        se=None if se_list is None else _standard_errors([se_list[i] for i in active_c], np.array([np.isfinite(Z_proc[i]) for i in active_c])),
+        se=None if se_list is None else standard_errors([se_list[i] for i in active_c], np.array([np.isfinite(Z_proc[i]) for i in active_c])),
     )
 
 

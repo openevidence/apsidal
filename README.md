@@ -18,6 +18,7 @@ Out-of-sample linkage disequilibrium (LD) panels, allele flips, uneven per-varia
 - **Multi-ancestry, consortium & multi-trait ready:** Combines cohorts across exact in-sample LD (`Same`), weighted reference haplotypes (`CohortPanel`), drifted single-population matrices (`CohortMatrix`), and multi-ancestry mixtures (`CohortMixture`, including standard-error-only ancestry inference via `makeup()`), handling rounded summary statistics, missing variants, uneven per-variant sample sizes, and isolated summary-statistic typos in one joint model (`fit_cohorts()`), alongside multi-signal colocalization (`coloc()`, `coloc_cohorts()`) and variant-to-gene linking.
 - **Individual-level eQTLs & crowded loci:** Includes a dedicated matrix-free sampler for individual-level cis-eQTLs (`finemap_qtl`) and exact in-sample LD regions with up to 127 signals (`finemap_insample`), alongside Ledoit-Wolf shrinkage (`Panel`) for same-population panels.
 - **Direct `.pbx` single-cell ingestion:** Reads local or HTTP(S) Range `.pbx` v1 single-cell files directly into `finemap_qtl()` and `coloc()` with no extra required dependencies.
+- **Signals or a polygenic background:** `finemap()` weighs every set of signals against a background of many small effects. It also returns the sets it holds back for this reason, each with the probability that it is a signal (`res.withheld_credible_sets`).
 - **Calibrated under the null:** Keeps false credible sets at zero across pure fine-mapping nulls and eliminates false distinct-signal calls across colocalization null suites.
 
 ## Installation
@@ -26,7 +27,7 @@ Out-of-sample linkage disequilibrium (LD) panels, allele flips, uneven per-varia
 pip install apsidal
 ```
 
-To install from source using only the pure-Python fallback without compiling C++, set `APSIDAL_PURE_PYTHON=1`. Optional extras install CUDA support (`pip install "apsidal[cuda]"`), or development tools (`pip install "apsidal[dev]"`).
+Linux (x86-64) and macOS 15 or newer (Apple silicon) get a prebuilt wheel; elsewhere pip compiles the C++ code if there is a compiler. To install from source using only the pure-Python fallback without compiling C++, set `APSIDAL_PURE_PYTHON=1`. Optional extras install CUDA support (`pip install "apsidal[cuda]"`), or development tools (`pip install "apsidal[dev]"`).
 
 ## Quick Start
 
@@ -86,7 +87,7 @@ For summary statistics with external LD, `finemap()` fits a causal-block Bayesia
 - **Use `finemap(z, R)`** whenever LD comes from a separate or mismatched reference panel, with any number of signals or cohorts, or for small individual-genotype eQTL cohorts (`n <= 150`).
 - **Use `finemap_insample(z, R)`** for exact in-sample LD with up to 127 signals, and **`finemap_qtl(X, y)`** for moderate-to-large individual-genotype cis-eQTL cohorts (`n >= 300`).
 - **Crowded regions need large panels:** With 25 or more strong signals, a separate panel of about 2,000 people separates most of them; with 500 people most stay merged or are withheld.
-- **Known tradeoffs:** Exact reversible MCMC is slower than variational approximations on dense 50-signal regions (minutes vs seconds) in exchange for higher recall and lower false-positive rates. Strong polygenic backgrounds can still produce occasional false credible sets, especially in `finemap_insample()`, and use `fit_cohorts([Same(...)])` when exact in-sample summary statistics or LD matrices have been rounded or contain missing variants.
+- **Known tradeoffs:** Exact reversible MCMC is slower than variational approximations on dense 50-signal regions (minutes vs seconds) in exchange for higher recall and lower false-positive rates. With a strong polygenic background and no single signal, `finemap_insample()` still gave false credible sets in 4 of 10 simulated regions with real LD, and `finemap()` in 1 of 8: where many small effects are likely, prefer `finemap()`. At sample sizes of several hundred thousand, `finemap()` can hold back real signals as possible background: look at `withheld_credible_sets`. Use `fit_cohorts([Same(...)])` when exact in-sample summary statistics or LD matrices have been rounded or contain missing variants.
 
 ## Documentation, Citation & License
 

@@ -2253,6 +2253,7 @@ def _finemap_engine_python(
         K_post = K_post.copy()
         K_post[0] = min(1.0, K_post[0] + (1.0 - K_post[0]) * bg_prob_py)
         K_post[1:] *= real1
+        sets = [{**s, "support": real1} for s in sets]
         if bg_prob_py > 0.5:
             withheld_out = [{**s, "location": s["location"][back]} for s in sets]
             sets = []
@@ -2269,7 +2270,7 @@ def _finemap_engine_python(
         "withheld": withheld_out,
         "K": K_post,
         "background": bg_prob_py,
-        "background_var": float(max(grounds[0], 0.0)) if grounds else 0.0,
+        "background_var": float(grounds[0]) if grounds and grounds[0] >= 0.0 else None,  # None: not given, and only averaged over
         "odds": odds_val,
         "elbo": elbo_val,
         "sweeps": int(total_kept),
@@ -2641,7 +2642,7 @@ def finemap_engine(
         "withheld": withheld_out,
         "K": K_post,
         "background": float(bg_prob),
-        "background_var": float(max(grounds[0], 0.0)) if grounds else 0.0,
+        "background_var": float(grounds[0]) if grounds and grounds[0] >= 0.0 else None,  # None: not given, and only averaged over
         "odds": float(odds),
         "elbo": elbo_val,
         "sweeps": int(T),
@@ -2829,6 +2830,7 @@ def colocalize_engine(
     rho_fixed = validate_rho_overlap(rho_overlap, same_ref)
     eff_share = float(p12_frac) if p12_frac is not None else float(share)
     pr_d = normalized_coloc_priors(p, p1_per_snp=p1_per_snp, share=eff_share)
+    ref_share = 0.1  # the evidence is worked out at the default priors and does not depend on the priors asked for, which enter below
     pi0, pi1, pi2, pi3, pi4 = pr_d["p0"], pr_d["p1"], pr_d["p2"], pr_d["p3"], pr_d["p4"]
 
     # 1. Single-pass unified fine-mapping per trait (identical seed -> exact 0.0 trait-swap symmetry!)
@@ -2995,8 +2997,8 @@ def colocalize_engine(
     rare = [float(np.dot(f["K"][1:], [1.0 / _further(k, None) for k in range(len(f["K"]) - 1)])) for f in (f1, f2)]
     c_mult = (
         p
-        * eff_share
-        / max((1.0 - eff_share) ** 2, 1e-12)
+        * ref_share
+        / (1.0 - ref_share) ** 2
         * math.sqrt(max(rare[0] * rare[1], 0.0) / max(float((1.0 - float(f1["K"][0])) * (1.0 - float(f2["K"][0]))), 1e-12))
     )
 
@@ -3054,7 +3056,7 @@ def colocalize_engine(
     l_odd1 = l_odd1 + max(biv_shift, min(0.0, l1_cap - l_odd1))
     l_odd2 = l_odd2 + max(biv_shift, min(0.0, l2_cap - l_odd2))
 
-    biv_h4_cap = lbf4_biv_lse - lp_p + math.log(max(eff_share / max(1.0 - eff_share, 1e-6), 1e-12))
+    biv_h4_cap = lbf4_biv_lse - lp_p + math.log(ref_share / (1.0 - ref_share))
     shift_h0 = max(biv_shift, min(0.0, biv_h4_cap - l_h4_h0))
     l_h4_h0 = l_h4_h0 + shift_h0
     l_h3_h0 = l_h3_h0 + shift_h0
@@ -3063,7 +3065,7 @@ def colocalize_engine(
     # Normalized 5-hypothesis posterior and exact Bayes factors relative to normalized priors (pi0..pi4)
     # Note: l_odd1, l_odd2, l_h3_h0, l_h4_h0 are already log-posterior ratios relative to H0 at the default
     # causal-block prior; when custom p1_per_snp is supplied, shift by log-prior ratio relative to default!
-    def_pr = normalized_coloc_priors(p, p1_per_snp=None, share=eff_share)
+    def_pr = normalized_coloc_priors(p, p1_per_snp=None, share=ref_share)
     lp_shift = np.array([
         0.0,
         math.log(max(pi1 / pi0, 1e-300)) - math.log(max(def_pr["p1"] / def_pr["p0"], 1e-300)),

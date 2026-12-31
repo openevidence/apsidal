@@ -1,4 +1,4 @@
-"""Summary statistics as nine programs write them: from the file to fine-mapped variants with effects in the right direction and per allele."""
+"""Summary statistics as ten programs write them: from the file to fine-mapped variants with effects in the right direction and per allele."""
 from __future__ import annotations
 
 import json
@@ -13,7 +13,7 @@ from apsidal._cli import main
 from apsidal._io import _match_allele_sign
 
 P, N, CAUSAL = 388, 1200, {60: 0.45, 190: -0.40, 320: 0.42}
-FORMATS = ("plink2_linear", "plink2_logistic", "regenie", "bolt", "saige", "metal", "finngen", "gwas_catalog", "cojo")
+FORMATS = ("plink2_linear", "plink2_logistic", "regenie", "bolt", "saige", "metal", "finngen", "gwas_catalog", "cojo", "gemma")
 
 
 def _write_bed(prefix: Path, X: np.ndarray, variants: list[tuple[str, str, int, str, str]]) -> None:
@@ -74,6 +74,8 @@ def _rows(s: dict, kind: str) -> list[list[str]]:
             out.append([c, str(pos), ea, oa, f(b), f(e), f(af), pv, rs, n])
         elif kind == "cojo":
             out.append([rs, ea, oa, f(af), f(b), f(e), pv, n])
+        elif kind == "gemma":
+            out.append([c, rs, str(pos), "0", ea, oa, f(af), f(b), f(e), "-1", "1", pv])
     return out
 
 
@@ -87,6 +89,7 @@ HEADERS = {
     "finngen": "#chrom pos ref alt rsids nearest_genes pval mlogp beta sebeta af_alt af_alt_cases af_alt_controls",
     "gwas_catalog": "chromosome base_pair_location effect_allele other_allele beta standard_error effect_allele_frequency p_value rsid n",
     "cojo": "SNP A1 A2 freq b se p N",
+    "gemma": "chr rs ps n_miss allele1 allele0 af beta se logl_H1 l_remle p_wald",
 }
 
 
@@ -219,9 +222,13 @@ def test_results_keep_standard_errors_for_effects_per_allele(tmp_path):
     two = apsidal.finemap_multi_ancestry([z, z], [R, R], se_list=[se, 3 * se], seed=1)
     np.testing.assert_allclose(two.se, 1.5 * se)  # the same effect per allele gives z-scores 1/se and 1/3 of that
     assert apsidal.finemap_multi_ancestry(None, [R, R], beta_list=[z * se, z * se], se_list=[se, se], seed=1).se is not None
+    one = apsidal.finemap_insample(z, R, se=se, seed=1)
+    np.testing.assert_allclose(mean(one).astype(float), one.beta_mean * se, rtol=1e-4, atol=1e-12)
     for bad in (se[:-1], -se):
         with pytest.raises(ValueError, match="se must be"):
             apsidal.finemap(z, R, se=bad)
+        with pytest.raises(ValueError, match="se must be"):
+            apsidal.finemap_insample(z, R, se=bad)
     with pytest.raises(ValueError, match="se must be"):
         c.to_finngen(tmp_path / "y", se=se[:-1])
 
@@ -309,3 +316,50 @@ def test_standard_errors_through_the_multi_ancestry_command(tmp_path):
     (tmp_path / "b").write_text("CHR\tBP\tSNP\tEA\tOA\tZ\n" + "".join(f"1\t{i}\tr{i}\tG\tA\t{-6.25 * R[i, j]:.8f}\n" for i in range(p)))
     assert main(["multi-ancestry", "--sumstats", *args, "--ld", ld, ld, "--out", str(tmp_path / "m.json")]) == 0
     assert json.loads((tmp_path / "m.json").read_text())["se"] is None  # one file has none
+
+
+def _panel(tmp_path: Path, name: str, freq: list[float], pairs: list[tuple[str, str]], seed: int, n: int = 400) -> tuple[np.ndarray, list[dict]]:
+    X = np.random.default_rng(seed).binomial(2, freq, (n, len(freq))).astype(float)
+    _write_bed(tmp_path / name, X, [("1", f"rs{j}", 100 + j, *a) for j, a in enumerate(pairs)])
+    return X, apsidal.read_plink(tmp_path / name)["variants"]
+
+
+def test_panels_know_their_allele_frequencies(tmp_path):
+    X, variants = _panel(tmp_path, "a", [0.2, 0.5, 0.9], [("A", "T"), ("C", "G"), ("A", "G")], 1)
+    np.testing.assert_allclose([v["eaf"] for v in variants], X.mean(axis=0) / 2)
+    head = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tp\tq\tr\n"
+    (tmp_path / "x.vcf").write_text(head + "1\t5\ta\tA\tT\t.\t.\t.\tGT\t0/1\t1|1\t./.\nX\t6\tb\tA\tG\t.\t.\t.\tGT:DS\t1:0.9\t0/1:1.2\t0:0\n1\t7\tc\tA\tG\t.\t.\t.\tGT\t.\t.\t.\n")
+    got = [v["eaf"] for v in apsidal.read_vcf(tmp_path / "x.vcf")["variants"]]
+    np.testing.assert_allclose(got, [0.75, 2.1 / 4, np.nan])
+
+
+def test_the_strand_of_palindromic_variants_is_read_from_the_frequencies(tmp_path):
+    """A study on the other strand names the alleles of A/T and C/G variants the wrong way round: only the frequencies show it."""
+    X, variants = _panel(tmp_path, "a", [0.2, 0.8, 0.5, 0.2], [("A", "T"), ("C", "G"), ("A", "T"), ("A", "G")], 1)
+    text = "CHR\tBP\tSNP\tEA\tOA\tBETA\tSE\tEAF\n"
+    rows = [("T", "A", 0.2), ("C", "G", 0.8), ("A", "T", 0.5), ("T", "C", 0.2)]  # first and last: other strand; third: cannot be told
+    full = _read(tmp_path, text + "".join(f"1\t{100 + j}\trs{j}\t{a}\t{b}\t0.5\t0.1\t{q}\n" for j, (a, b, q) in enumerate(rows)))
+    h = apsidal.harmonize_sumstats_ld(full, variants)
+    assert h["variant_ids"] == ["rs0", "rs1", "rs3"] and h["signs"].tolist() == [1, 1, 1]
+    bare = _read(tmp_path, text.replace("\tEAF", "") + "".join(f"1\t{100 + j}\trs{j}\t{a}\t{b}\t0.5\t0.1\n" for j, (a, b, _) in enumerate(rows)))
+    h = apsidal.harmonize_sumstats_ld(bare, variants)
+    assert h["variant_ids"] == ["rs0", "rs1", "rs2", "rs3"] and h["signs"].tolist() == [-1, 1, 1, 1]  # no frequencies in the study: as written
+
+
+def test_panels_of_two_ancestries_are_matched_by_alleles_and_not_by_frequency(tmp_path):
+    out, z, R = tmp_path / "o.json", [0.3, 0.1, 9.0, -0.2, 0.4, 0.2], []
+    for name, q, seed in (("a", 0.25, 1), ("b", 0.75, 2)):
+        R.append(np.corrcoef(_panel(tmp_path, name, [q] * 6, [("A", "T")] * 6, seed)[0].T))
+        (tmp_path / f"{name}.tsv").write_text("CHR\tBP\tSNP\tEA\tOA\tZ\tEAF\n" + "".join(f"1\t{100 + j}\trs{j}\tA\tT\t{x}\t{q}\n" for j, x in enumerate(z)))
+    files = [str(tmp_path / n) for n in ("a.tsv", "b.tsv", "a.bed", "b.bed")]
+    assert main(["multi-ancestry", "--sumstats", *files[:2], "--ld", *files[2:], "--out", str(out)]) == 0
+    res = json.loads(out.read_text())
+    direct = apsidal.finemap_multi_ancestry([np.array(z)] * 2, R, seed=1)
+    np.testing.assert_allclose(res["beta_mean"], direct.beta_mean, atol=1e-6)
+
+
+def test_no_variant_in_common_with_the_panel_is_an_error(tmp_path):
+    _, variants = _panel(tmp_path, "a", [0.3, 0.4], [("A", "G"), ("C", "T")], 1)
+    other = _read(tmp_path, "CHR\tBP\tSNP\tEA\tOA\tZ\n1\t900\tx1\tA\tG\t3\n1\t901\tx2\tC\tT\t1\n")
+    with pytest.raises(ValueError, match="no variant of the summary statistics matches the LD panel"):
+        apsidal.harmonize_sumstats_ld(other, variants)

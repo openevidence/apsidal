@@ -55,7 +55,9 @@ def _load_sumstats_for_ld(ss_path: str, ld_path: str) -> tuple[np.ndarray, np.nd
     R, ld_vars = _load_ld_and_variants(ld_path)
     if ld_vars is not None:
         hm = apsidal.harmonize_sumstats_ld(ss, ld_vars, R)
-        return hm["z"], hm["R"], hm["variant_ids"], hm["variants"], hm["n"], _known(hm["se"])
+        # without the frequencies of the panel: they differ between ancestries, and would not tell the strand when files are matched to each other
+        variants = [{k: x for k, x in v.items() if k != "eaf"} for v in hm["variants"]]
+        return hm["z"], hm["R"], hm["variant_ids"], variants, hm["n"], _known(hm["se"])
     if len(ss["z"]) != len(R):
         raise ValueError(
             f"{ss_path} has {len(ss['z'])} variants and {ld_path} {len(R)}; an LD matrix without variant names must list the same variants in the same order"
@@ -130,6 +132,7 @@ def _fm_json_dict(res: Any, variants: list[dict[str, Any]] | None = None) -> dic
         "n_credible_sets": len(res.credible_sets),
         **({"gene_name": res.diagnostics["pbx"]["gene_name"]} if isinstance(res.diagnostics, dict) and isinstance(res.diagnostics.get("pbx"), dict) and "gene_name" in res.diagnostics["pbx"] else {}),
         "credible_sets": res.credible_sets,
+        "withheld_credible_sets": res.withheld_credible_sets,
         "diagnostics": {k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in res.diagnostics.items()},
     }
 

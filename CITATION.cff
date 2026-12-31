@@ -2,8 +2,8 @@ cff-version: 1.2.0
 message: "If you use APSIDAL in your research, please cite it using the metadata below (first author: Alexander Tarashansky; corresponding author: OpenEvidence)."
 title: "APSIDAL: Zero-tuning-knob, LD-mismatch-robust statistical fine-mapping, empirical-Bayes multi-trait colocalization, and variant-to-gene linking"
 type: software
-version: "0.20.1"
-date-released: "2026-12-30"
+version: "0.21.0"
+date-released: "2026-12-31"
 license: Apache-2.0
 repository-code: "https://github.com/openevidence/apsidal"
 authors:
