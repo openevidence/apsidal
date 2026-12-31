@@ -1,5 +1,7 @@
 # APSIDAL
 
+Part of [Panbiota](https://github.com/openevidence/panbiota) — OpenEvidence's open-source computational biology stack.
+
 **Statistical fine-mapping, multi-trait colocalization, single-cell eQTL mapping, and variant-to-gene linking built for mismatched LD.**
 
 APSIDAL maps likely causal genetic variants from GWAS summary statistics, multi-ancestry cohorts, or individual-level genotypes without manual tuning knobs. It runs on CPU through NumPy, SciPy, and a portable C++20/OpenMP accelerator (with an automatic pure-Python fallback).
