@@ -12,6 +12,9 @@ here = Path(apsidal.__file__).resolve().parent
 assert "site-packages" in here.parts, f"not the installed package: {here}"
 assert _native.native_available() is True, f"no native code in {here}: {sorted(p.name for p in here.iterdir())}"
 
+library = _native._find_library()
+assert library and b"libgomp" not in Path(library).read_bytes() and b"libomp" not in Path(library).read_bytes(), "the library needs an OpenMP runtime"
+
 p, a, b = 120, 30, 85
 R = 0.8 ** np.abs(np.subtract.outer(np.arange(p), np.arange(p)))
 noise = np.linalg.cholesky(R) @ np.random.default_rng(1).standard_normal((p, 2))
@@ -26,6 +29,7 @@ def holds(sets: list, variant: int) -> bool:
 for fit_one in (apsidal.finemap, apsidal.finemap_insample):
     sets = [s["indices"] for s in fit_one(z, R, seed=1, n_threads=2).credible_sets]
     assert holds(sets, a) and holds(sets, b), (fit_one.__name__, sets)
+    assert np.array_equal(fit_one(z, R, seed=1, n_threads=1).pip, fit_one(z, R, seed=1, n_threads=4).pip), "the result depends on the number of threads"
 fit = apsidal.fit_cohorts([apsidal.Same(np.arange(p), z, np.full(p, 100.0), R)], p, seed=1)
 assert fit["pip"][a] > 0.5 and fit["pip"][b] > 0.5, fit["pip"][[a, b]]
 assert apsidal.coloc(z, z2, R, seed=1).pp_h4 > 0.8

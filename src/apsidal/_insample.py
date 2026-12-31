@@ -25,7 +25,7 @@ from scipy.linalg.lapack import dpstrf, dtrtri
 from ._native import get_library
 from ._pbx import PbxReader, is_pbx_source, read_pbx_expression, validate_pbx_genotype_alignment
 from ._types import FineMapResult
-from ._spectral import FactoredLD, _OneBlasThread, standard_errors, validate_runtime_args
+from ._spectral import FactoredLD, _OneBlasThread, read_matrix, standard_errors, validate_runtime_args
 
 _DEFAULT_SIZES: tuple[float, ...] = (4.0, 16.0, 64.0, 256.0)
 _DEFAULT_HEAT: tuple[float, ...] = (1.0, 0.7, 0.45)
@@ -96,7 +96,7 @@ def insample_loglik(
 
 def _validate_corr_matrix(R: Any, expected_p: int | None = None) -> tuple[np.ndarray, np.ndarray]:
     """Validate a finite symmetric correlation matrix (diagonal in {0, 1}, |R_ij| <= 1, non-zero positive rank)."""
-    R_a = np.asarray(R, dtype=np.float64)
+    R_a = read_matrix(R)
     if R_a.ndim != 2 or R_a.shape[0] != R_a.shape[1]:
         raise ValueError(f"R must be a square 2D correlation matrix (got shape {R_a.shape})")
     p = R_a.shape[0]
@@ -345,6 +345,7 @@ class _PyInsampleChain:
         seed: int,
         own: int | None = None,
     ) -> None:
+        self.wide = not gram and G.dtype == np.float64  # columns that stand for a matrix, which holds rounded numbers
         self.G = G.astype(np.float64)
         self.p = len(z)
         self.gram = bool(gram)
@@ -375,6 +376,8 @@ class _PyInsampleChain:
             self._rcache.move_to_end(j)
             return r
         r = self.G[j].copy() if self.gram else (self.G @ self.G[j])
+        if self.wide:
+            r = np.round(r, 11).astype(np.float32).astype(np.float64)
         r[j] = 1.0
         self._rcache[j] = r
         if len(self._rcache) > self._rcache_cap:
@@ -392,7 +395,7 @@ class _PyInsampleChain:
         r = self._rcache.get(i)
         if r is not None:
             return float(r[j])
-        return float(np.dot(self.G[i], self.G[j]))
+        return float(np.dot(self.G[i], self.G[j])) if not self.wide else float(self._row(j)[i])
 
     def look(self, drop_idx: int):
         g0 = [self.g[a] for a in range(len(self.g)) if a != drop_idx]
@@ -948,8 +951,11 @@ def _sample_core(
     own: int | None = None,
     sets_link: float = 0.0,
     n_threads: int = 1,
+    wide: bool = False,
 ) -> dict[str, Any]:
-    """Canonicalized AOT C++20 / Pure-Python MCMC core (0.0 perm, sign, scale invariance)."""
+    """Canonicalized AOT C++20 / Pure-Python MCMC core (0.0 perm, sign, scale invariance).
+
+    wide: G holds columns (gram is False) and stays in double precision, for the same correlations as in a matrix of them."""
     G_in = np.asarray(G, dtype=np.float64)
     p, n_cols = G_in.shape
     z_in = np.asarray(z, dtype=np.float64)
@@ -992,7 +998,7 @@ def _sample_core(
         G_al = (G_in * sgn[:, None]) * sgn[None, :]
         G_c = np.require(np.round(G_al[np.ix_(ord_c, ord_c)], 11), dtype=np.float32, requirements=("C", "A"))
     else:
-        G_c = np.require(G_in[ord_c] * sgn[ord_c, None], dtype=np.float32, requirements=("C", "A"))
+        G_c = np.require(G_in[ord_c] * sgn[ord_c, None], dtype=np.float64 if wide else np.float32, requirements=("C", "A"))
     z_c = np.require(z_al[ord_c], dtype=np.float64, requirements=("C", "A"))
     info_c = np.require((info_al if own_i >= p else info_in)[ord_c], dtype=np.float64, requirements=("C", "A"))
     _lw_ord = lw_norm[:, ord_c]
@@ -1013,7 +1019,8 @@ def _sample_core(
             lib.insample_run(
                 0 if gram else int(n_cols),
                 int(p),
-                _ptr(G_c, _F),
+                None if wide else _ptr(G_c, _F),
+                _ptr(G_c, _D) if wide else None,
                 _ptr(z_c, _D),
                 _ptr(info_c, _D),
                 float(N),
@@ -1408,12 +1415,13 @@ def finemap_insample(
     external LD panels (``panel_n=<n_ref>`` or ``panel_n="auto"``, denoised via Ledoit-Wolf 2020 ``Panel(R)``).
     For cross-ancestry, mismatched, or allele-flipped external LD panels, use ``apsidal.finemap()``.
 
-    ``R`` may be ``FactoredLD(X)``: the result is that of the correlation matrix of ``X``.
+    ``R`` may be ``FactoredLD(X)``: the result is that of the correlation matrix of ``X``, which is not built if there are more
+    variants than people and ``panel_n`` is not given.
     ``se``: standard errors per allele. The result keeps them, for exports with effects per allele.
     """
     with _OneBlasThread():  # so that the result does not depend on the number of BLAS threads
         res = _fit_insample(
-            z, _correlations(R, np.size(z)) if isinstance(R, FactoredLD) else R, panel_n=panel_n, classes=classes, tables=tables,
+            z, _factored_input(R, np.size(z), panel_n) if isinstance(R, FactoredLD) else R, panel_n=panel_n, classes=classes, tables=tables,
             coverage=coverage, min_purity=min_purity, tol=tol, seed=seed, device=device, backend=backend, n_threads=n_threads, **kw,
         )
     if se is not None:
@@ -1421,14 +1429,40 @@ def finemap_insample(
     return res
 
 
-def _correlations(R: FactoredLD, p: int) -> np.ndarray:
-    """The matrix behind factored LD. Variants that do not vary have zeros, also on the diagonal."""
+class _Columns:
+    """Factored LD with more variants than rows: standardized genotypes X (rows x variants), zero where a variant does not vary."""
+
+    def __init__(self, X: np.ndarray) -> None:
+        self.X = X
+        self.active = np.any(X != 0.0, axis=0)
+
+    def region(self, z: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Order and signs of the variants that vary, as _canonical_order_insample() finds them, and F and u with R = F F', z = F u: from
+        the eigenvectors of X X', which has one row per person and not per variant."""
+        X, z_a = self.X[:, self.active], z[self.active]
+        K = X @ X.T / len(X)
+        rz = X.T @ (X @ z_a) / len(X)
+        sign = np.where(z_a < -1e-12, -1.0, np.where(z_a > 1e-12, 1.0, np.where(rz < -1e-12, -1.0, 1.0)))
+        r2 = np.einsum("ij,ij->j", X, K @ X) / len(X)
+        perm = np.lexsort((-np.round(rz * sign, 9), -np.round(r2, 9), -np.round(z_a * sign, 9))).astype(np.int64)
+        lam, V = np.linalg.eigh(K)
+        F = (X.T @ V[:, ::-1])[perm] * (sign[perm] / math.sqrt(len(X)))[:, None]
+        # as many directions as leave less than 1e-9 of the variance of every variant, the rule of Directions
+        left = np.max(np.cumsum((F * F)[:, ::-1], axis=1), axis=0)
+        F = F[:, : max(F.shape[1] - int(np.searchsorted(left, 1e-9, side="right")), 1)]
+        return perm, sign, F, (F.T @ (z_a * sign)[perm]) / np.maximum(lam[::-1][: F.shape[1]], 1e-300)
+
+
+def _factored_input(R: FactoredLD, p: int, panel_n: Any) -> np.ndarray | _Columns:
+    """Factored LD as the correlation matrix, or as columns where that takes less memory and the matrix itself is not needed."""
     X = np.asarray(R.X, dtype=np.float64)
     if X.ndim != 2 or X.shape[1] != p or not np.all(np.isfinite(X)):
         raise ValueError(f"FactoredLD must hold finite numbers for {p} variants, got shape {X.shape}")
     size = np.sqrt(np.mean(X * X, axis=0))
     some = size > 1e-6
-    X = np.where(some, X / np.where(some, size, 1.0), 0.0)
+    X = X * np.where(some, 1.0 / np.where(some, size, 1.0), 0.0)
+    if p > len(X) and panel_n is None:
+        return _Columns(X)
     out = X.T @ X / len(X)
     np.fill_diagonal(out, some.astype(np.float64))
     return out
@@ -1436,7 +1470,7 @@ def _correlations(R: FactoredLD, p: int) -> np.ndarray:
 
 def _fit_insample(
     z: np.ndarray,
-    R: np.ndarray | Panel,
+    R: np.ndarray | Panel | _Columns,
     *,
     panel_n: float | str | None,
     classes: np.ndarray | None,
@@ -1477,6 +1511,10 @@ def _fit_insample(
             raise ValueError(f"R shape ({R.p_full}, {R.p_full}) does not match z length ({p})")
         active = R.active.copy()
         R_valid: np.ndarray | None = None
+    elif isinstance(R, _Columns):
+        active, R_valid = R.active, None
+        if not np.any(active):
+            raise ValueError("R has zero positive-variance variants (zero rank)")
     else:
         R_valid, active = _validate_corr_matrix(R, expected_p=p)
 
@@ -1566,36 +1604,48 @@ def _fit_insample(
             },
         )
 
-    # Exact in-sample LD mode: subset to polymorphic active variants & canonically pre-sort BEFORE Directions(R)!
-    assert R_valid is not None
-    z_act = z_a[idx_act]
-    R_act = R_valid[np.ix_(idx_act, idx_act)]
-    perm_a, s_pre_a = _canonical_order_insample(z_act, R_act)
-    z_c = (z_act * s_pre_a)[perm_a]
-    R_c = (R_act * np.outer(s_pre_a, s_pre_a))[np.ix_(perm_a, perm_a)]
+    # Exact in-sample LD: variants that vary, in canonical order; u are the coordinates of z in the N directions of R
+    if isinstance(R, _Columns):
+        R_act = None
+        perm_a, s_pre_a, F, u = R.region(z_a)
+        N = F.shape[1]
+    else:
+        assert R_valid is not None
+        z_act = z_a[idx_act]
+        R_act = R_valid[np.ix_(idx_act, idx_act)]
+        perm_a, s_pre_a = _canonical_order_insample(z_act, R_act)
+        z_c = (z_act * s_pre_a)[perm_a]
+        R_c = (R_act * np.outer(s_pre_a, s_pre_a))[np.ix_(perm_a, perm_a)]
+        D_obj = Directions(R_c)
+        N = D_obj.N
+        u = D_obj(z_c) if N >= 2 else np.zeros(1)
     orig_map = idx_act[perm_a]
-
-    D_obj = Directions(R_c)
-    if D_obj.N < 2:
+    if N < 2:
         return _rank1_unit_noise_result(
             p, idx_act, z_a, R_act, v_grid, classes, tables,
-            float(coverage), float(min_purity), rank_val=int(D_obj.N), people_val=math.inf,
+            float(coverage), float(min_purity), rank_val=int(N), people_val=math.inf,
         )
-
-    u = D_obj(z_c)
     u_norm2 = float(u @ u)
     if u_norm2 <= 1e-30:
         nc = int(np.max(classes)) + 1 if classes is not None and len(classes) else 1
         return _empty_result(p, "insample", nc=nc)
-    G_mat, y_sc, h_info = (R_c, z_c, np.ones(len(z_c), dtype=np.float64)) if D_obj.whole else D_obj.weigh(u)
-    s_rms = math.sqrt(u_norm2 / D_obj.N)
-    G_d, z_d, inf_d, grp, sgns = _dedup_symmetric_gram(G_mat, y_sc / s_rms, h_info)
+    s_rms = math.sqrt(u_norm2 / N)
     cls_c = None if classes is None else np.asarray(classes, dtype=np.int64)[orig_map]
-    out_raw = _fit_grouped(G_d, z_d, float(D_obj.N), v_grid, True, cls_c, tables, grp, info=inf_d, **sampler_kw)
-    b_c = out_raw["effect"] * sgns * s_rms / np.sqrt(h_info)
-    m_proj = D_obj(R_c @ b_c)
+    if isinstance(R, _Columns):
+        h_info = np.maximum(np.einsum("ij,ij->i", F, F), 1e-12)
+        unit = F / np.sqrt(h_info)[:, None]
+        first, grp, z_d, sgns = _dedup_symmetric_genotypes(unit.T, u / math.sqrt(u_norm2), float(N))
+        out_raw = _fit_grouped(unit[first], z_d, float(N), v_grid, False, cls_c, tables, grp, info=h_info[first], wide=True, **sampler_kw)
+        b_c = out_raw["effect"] * sgns * s_rms / np.sqrt(h_info)
+        left = u - F.T @ b_c
+    else:
+        G_mat, y_sc, h_info = (R_c, z_c, np.ones(len(z_c), dtype=np.float64)) if D_obj.whole else D_obj.weigh(u)
+        G_d, z_d, inf_d, grp, sgns = _dedup_symmetric_gram(G_mat, y_sc / s_rms, h_info)
+        out_raw = _fit_grouped(G_d, z_d, float(N), v_grid, True, cls_c, tables, grp, info=inf_d, **sampler_kw)
+        b_c = out_raw["effect"] * sgns * s_rms / np.sqrt(h_info)
+        left = u - D_obj(R_c @ b_c)
     k_exp = float(np.dot(out_raw["number"], np.arange(len(out_raw["number"]))))
-    noise_est = float(np.sum((u - m_proj) ** 2)) / max(float(D_obj.N) - k_exp, 1.0)
+    noise_est = float(np.sum(left**2)) / max(float(N) - k_exp, 1.0)
 
     pip_orig = np.zeros(p, dtype=np.float64)
     eff_orig = np.zeros(p, dtype=np.float64)
@@ -1611,7 +1661,7 @@ def _fit_insample(
         engine_name="insample", sigma2=noise_est, sweeps=int(out_raw["sweeps"]),
         converged=bool(out_raw["error"] <= tol),
         diag_extra={
-            "noise": noise_est, "people": math.inf, "unseen": 0.0, "rank": int(D_obj.N),
+            "noise": noise_est, "people": math.inf, "unseen": 0.0, "rank": int(N),
             "signals": sigs_orig, "number": out_raw["number"].tolist(),
             "pip_se": float(out_raw["error"]), "record": rec_out, "reference_ld_suspected": bool(noise_est > 2.0),
         },
@@ -1935,7 +1985,7 @@ class _CohortDirections:
 
     def __init__(self, R: np.ndarray, tol: float = 1e-10) -> None:
         from scipy.linalg import solve_triangular
-        from scipy.linalg.lapack import dpstrf, dtrtri
+        from scipy.linalg.lapack import dpstrf
 
         R_a = np.asarray(R, dtype=np.float64)
         C, order, rank, info = dpstrf(R_a, lower=1, tol=tol)

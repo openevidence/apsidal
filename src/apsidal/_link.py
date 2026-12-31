@@ -3,10 +3,24 @@ from __future__ import annotations
 
 import datetime
 import math
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import pandas as pd
+
+
+class _Pandas:
+    """pandas, loaded at its first use: only link_genes() needs it, and it takes 40 MB and a third of a second."""
+
+    def __getattr__(self, name: str) -> Any:
+        import pandas
+
+        return getattr(pandas, name)
+
+
+if TYPE_CHECKING:
+    import pandas as pd
+else:
+    pd = _Pandas()
 
 _NON_REAL_NO_BOOL = (
     complex, np.complexfloating,

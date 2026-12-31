@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "apsidal"
-version = "0.21.0"
+version = "0.22.0"
 description = "Zero-tuning-knob, LD-mismatch-robust statistical fine-mapping, empirical-Bayes multi-trait colocalization, and variant-to-gene linking."
 readme = "README.md"
 license = "Apache-2.0"
@@ -61,7 +61,7 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-apsidal = ["py.typed", "csrc/*.cpp", "*.so", "*.dylib", "*.pyd"]
+apsidal = ["py.typed", "csrc/*.cpp", "csrc/*.hpp", "*.so", "*.dylib", "*.pyd"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

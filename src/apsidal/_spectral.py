@@ -210,6 +210,14 @@ def _is_sparse_ld(R: Any) -> bool:
     return bool(sp.issparse(R))
 
 
+def read_matrix(R: Any) -> np.ndarray:
+    """R as numbers in double precision; ValueError for an object that does not give any."""
+    try:
+        return np.asarray(R, dtype=np.float64)
+    except TypeError as e:
+        raise ValueError(f"R of type {type(R).__name__} and shape {getattr(R, 'shape', None)} cannot be read as a matrix of numbers: {e}") from e
+
+
 def _dense_p_error(p: int) -> ValueError:
     return ValueError(
         f"Dense p x p LD matrix with p={p} >= {_DENSE_MAX_P} is not supported "

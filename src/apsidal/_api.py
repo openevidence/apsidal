@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 
 import math
+import warnings
 from collections.abc import Sequence
 from typing import Any
 
@@ -609,7 +610,13 @@ def finemap_batch(
 
     # With annotations for every locus their weights are learned from all loci together, otherwise from each locus that has some.
     # Weights that a locus brings along are kept, as in finemap()
-    together = all("annotations" in kw for kw in args)
+    some = sum("annotations" in kw for kw in args)
+    together = some == n_loci
+    if some and not together:
+        warnings.warn(
+            f"only {some} of {n_loci} loci have annotations: their weights are learned from each of these loci alone, not from all together",
+            UserWarning, stacklevel=2,
+        )
     A_list = [kw.pop("annotations") for kw in args] if together else []
     results = parallel_map_loci(_run_one_locus, args, nt)
 

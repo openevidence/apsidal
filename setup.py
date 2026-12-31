@@ -12,10 +12,6 @@ from setuptools.command.build_ext import build_ext
 
 def _compiler_supports_flag(compiler, flag: str, *, link: bool = True) -> bool:
     """Probe whether the active C++ compiler (and optionally linker) accepts a flag."""
-    if os.environ.get("APSIDAL_NO_OPENMP", "") == "1" and "openmp" in flag:
-        return False
-    if sys.platform == "darwin" and flag == "-fopenmp":
-        return False
     with tempfile.TemporaryDirectory() as td:
         src = Path(td) / "probe.cpp"
         src.write_text("int main() { return 0; }\n", encoding="utf-8")
@@ -34,17 +30,15 @@ class OptionalCppBuildExt(build_ext):
     def build_extensions(self) -> None:
         if os.environ.get("APSIDAL_PURE_PYTHON", "") == "1":
             return
-        use_openmp = _compiler_supports_flag(self.compiler, "-fopenmp", link=True)
-        use_simd = (not use_openmp) and _compiler_supports_flag(self.compiler, "-fopenmp-simd", link=False)
+        use_simd = _compiler_supports_flag(self.compiler, "-fopenmp-simd", link=False)  # vector loops only: no OpenMP library
         for ext in self.extensions:
             cflags = ["-std=c++20", "-O3", "-fPIC"]
             lflags: list[str] = []
             if sys.platform != "win32":
                 cflags.extend(["-Wall", "-Wextra", "-ffp-contract=off", "-fno-math-errno", "-fno-trapping-math"])
-            if use_openmp:
-                cflags.append("-fopenmp")
-                lflags.append("-fopenmp")
-            elif use_simd:
+                cflags.append("-pthread")
+                lflags.append("-pthread")
+            if use_simd:
                 cflags.append("-fopenmp-simd")
             if sys.platform.startswith("linux") and _compiler_supports_flag(self.compiler, "-Wl,-s", link=True):
                 lflags.append("-Wl,-s")  # leave out the symbol table that only debuggers need
@@ -70,6 +64,7 @@ if os.environ.get("APSIDAL_PURE_PYTHON", "") != "1":
         Extension(
             "apsidal._core",
             sources=["src/apsidal/csrc/apsidal_core.cpp", "src/apsidal/csrc/apsidal_insample.cpp"],
+            depends=["src/apsidal/csrc/threads.hpp", "src/apsidal/csrc/vec.hpp"],
             language="c++",
             optional=True,
         )

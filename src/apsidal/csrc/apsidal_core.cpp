@@ -21,14 +21,16 @@
 #include <memory>
 #include <numeric>
 #include <queue>
-#ifdef _OPENMP
-#include <omp.h>
-#endif
+#include "threads.hpp"
+#include "vec.hpp"
 #include <optional>
 #include <vector>
 #include <map>
 #include <cstdint>
 #include <cstring>
+#ifdef __GLIBC__ // defined by the headers above
+#include <malloc.h>
+#endif
 #include <algorithm>
 using std::vector;
 typedef double D;
@@ -39,50 +41,6 @@ static constexpr D NONE = -1e300;
 static constexpr D SQA = 6.0, SQN = 2.0;
 // constants of densities: log pi, log sqrt(2 pi)
 static constexpr D LPI = 1.1447298858494002, LS2PI = 0.9189385332046727;
-// loops over variants are vectorized only if what they call is inlined
-#define INLINE static inline __attribute__((always_inline))
-
-INLINE int64_t bits(D x) {
-  int64_t i;
-  std::memcpy(&i, &x, 8);
-  return i;
-}
-INLINE D real(int64_t i) {
-  D x;
-  std::memcpy(&x, &i, 8);
-  return x;
-}
-INLINE D xexp(D x) { // exp for x < 709; 0 below -708
-  const D big = 6755399441055744.0, t = x * 1.4426950408889634 + big, n = t - big,
-          r = (x - n * 0.69314718036912381649) - n * 1.90821492927058770002e-10;
-  D q = 1.6059043836821613e-10;
-  q = q * r + 2.08767569878681e-9;
-  q = q * r + 2.505210838544172e-8;
-  q = q * r + 2.755731922398589e-7;
-  q = q * r + 2.7557319223985893e-6;
-  q = q * r + 2.48015873015873e-5;
-  q = q * r + 1.984126984126984e-4;
-  q = q * r + 1.388888888888889e-3;
-  q = q * r + 8.333333333333333e-3;
-  q = q * r + 4.1666666666666664e-2;
-  q = q * r + 0.16666666666666666;
-  q = q * r + 0.5;
-  q = q * r + 1;
-  q = q * r + 1;
-  const D s = real((int64_t)((uint64_t)(bits(t) - 0x4338000000000000LL + 1023) << 52));
-  return x < -708 ? 0 : q * s;
-}
-INLINE D xlog(D x) { // log for x > 0
-  const int64_t i = bits(x);
-  const uint64_t u = (uint64_t)i - 0x3fe6a09e667f3bcdULL + 0x8000000000000000ULL;
-  const int64_t k = (int64_t)(u >> 52) - 2048;
-  const D m = real(i - (int64_t)((uint64_t)k << 52)), n = real(k + 0x4338000000000000LL) - 6755399441055744.0, f = m - 1,
-          s = f / (2 + f), z = s * s, w = z * z, h = 0.5 * f * f;
-  const D R =
-      z * (0.6666666666666735130 + w * (0.2857142874366239149 + w * (0.1818357216161805012 + w * 0.1479819860511658591))) +
-      w * (0.3999999999940941908 + w * (0.2222219843214978396 + w * 0.1531383769920937332));
-  return n * 0.69314718036912381649 - ((h - (s * (h + R) + n * 1.90821492927058770002e-10)) - f);
-}
 INLINE D most(D a, D b) { return a > b ? a : b; }
 INLINE D join(D a, D b) { return a > b ? a + xlog(1 + xexp(b - a)) : b + xlog(1 + xexp(a - b)); } // log(e^a + e^b)
 INLINE D skew(D r) {
@@ -274,14 +232,14 @@ struct Ref {
       if (q < h && *q == b) r = val[q - idx];
     } else if (!Xo.empty()) {
       const D *x = Xo.data() + (size_t)i * n, *y = y_ord() + (size_t)j * n;
-#if defined(_OPENMP) && !defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__) // needs -fopenmp-simd
 #pragma omp simd reduction(+ : r)
 #endif
       for (int k = 0; k < n; k++) r += x[k] * y[k];
       return fix(r);
     } else {
       const D *x = X + (size_t)a * n, *y = Y + (size_t)b * n;
-#if defined(_OPENMP) && !defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__) // needs -fopenmp-simd
 #pragma omp simd reduction(+ : r)
 #endif
       for (int k = 0; k < n; k++) r += x[k] * y[k];
@@ -310,7 +268,7 @@ struct Ref {
         const D* y2 = y1 + n;
         const D* y3 = y2 + n;
         D r0 = 0, r1 = 0, r2 = 0, r3 = 0;
-#if defined(_OPENMP) && !defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__) // needs -fopenmp-simd
 #pragma omp simd reduction(+ : r0, r1, r2, r3)
 #endif
         for (int k = 0; k < n; k++) {
@@ -328,7 +286,7 @@ struct Ref {
       for (; i < p; i++) {
         const D* y0 = Yp + (size_t)i * n;
         D r0 = 0;
-#if defined(_OPENMP) && !defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__) // needs -fopenmp-simd
 #pragma omp simd reduction(+ : r0)
 #endif
         for (int k = 0; k < n; k++) r0 += x[k] * y0[k];
@@ -339,7 +297,7 @@ struct Ref {
       for (int i = 0; i < p; i++) {
         const D* y = Y + (size_t)od[i] * n;
         D r = 0;
-#if defined(_OPENMP) && !defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__) // needs -fopenmp-simd
 #pragma omp simd reduction(+ : r)
 #endif
         for (int k = 0; k < n; k++) r += x[k] * y[k];
@@ -369,7 +327,7 @@ struct Ref {
         const D* y2 = y1 + n;
         const D* y3 = y2 + n;
         D r0 = 0, r1 = 0, r2 = 0, r3 = 0;
-#if defined(_OPENMP) && !defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__) // needs -fopenmp-simd
 #pragma omp simd reduction(+ : r0, r1, r2, r3)
 #endif
         for (int k = 0; k < n; k++) {
@@ -387,7 +345,7 @@ struct Ref {
       for (; i < p; i++) {
         const D* y0 = Yp + (size_t)i * n;
         D r0 = 0;
-#if defined(_OPENMP) && !defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__) // needs -fopenmp-simd
 #pragma omp simd reduction(+ : r0)
 #endif
         for (int k = 0; k < n; k++) r0 += x[k] * y0[k];
@@ -409,7 +367,7 @@ struct Ref {
       for (int i = 0; i < p; i++) {
         const D* y = Y + (size_t)od[i] * n;
         D r = 0;
-#if defined(_OPENMP) && !defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__) // needs -fopenmp-simd
 #pragma omp simd reduction(+ : r)
 #endif
         for (int k = 0; k < n; k++) r += x[k] * y[k];
@@ -852,7 +810,7 @@ struct Data {
     return s;
   }
   // what the signals leave of the variants from .. to
-  void project(int from, int to) {
+  WIDE void project(int from, int to) {
     D *m = mu.data(), *mv = kv.data(), *hh = h.data(), *hw = hv.data(), *qq = q.data(), *ab = ba.data(), *ka = kap.data(),
       *bo = bt.data();
     const D* zz = z.data();
@@ -991,7 +949,7 @@ struct Data {
     ek[j] = k;
   }
   // all innovations: the regular case in vector form, exceptions one by one
-  void edges() {
+  WIDE void edges() {
     const int* k_ = pk.data();
     D *H = t1.data(), *c2 = t2.data(), *be = eb.data();
     const D *hh = h.data(), *ka = kap.data(), *qq = q.data(), *zz = z.data(), *re_ = re.data();
@@ -1116,7 +1074,7 @@ struct Data {
   }
   // log likelihood of the innovations along a grid of one level, everything else fixed (t). which: 0 shrinkage, 1 LD error, 2
   // noise of its own, 3 only t itself
-  void along(Par t, int which, const D* grid, int n, D* L) {
+  WIDE void along(Par t, int which, const D* grid, int n, D* L) {
     const D *o = on.data(), *d = ed.data(), *hh = eh.data(), *l = el.data(), *aa = ea.data(), *f = em.data(), *e1 = ev.data(),
             *x = which == 1 ? l : aa, *y = which == 1 ? on.data() : f;
     D *v0 = t1.data(), *dd = t2.data(), *x1 = Lp.data(), *x2 = Ep.data();
@@ -1139,16 +1097,24 @@ struct Data {
       D r = 0;
       for (int q = 0; q < p; q += 32) {
         const int m = std::min(q + 32, p);
-        D P = 1, Q = 0; // one logarithm per 32 variances
-#if defined(_OPENMP) && !defined(__clang__)
-#pragma omp simd reduction(* : P) reduction(+ : Q)
+        D Ps[4] = {1, 1, 1, 1}, Qs[4] = {0, 0, 0, 0}; // one logarithm per 32 variances; four parts, whatever the width of a vector
+        int k = q;
+        for (; k + 4 <= m; k += 4)
+#if defined(__GNUC__) && !defined(__clang__) // needs -fopenmp-simd
+#pragma omp simd
 #endif
-        for (int j = q; j < m; j++) {
-          const D v = v0[j] + g_ * x1[j] + g2_ * x2[j];
-          P *= v;
-          Q += dd[j] / v;
+          for (int a = 0; a < 4; a++) {
+            const D v = v0[k + a] + g_ * x1[k + a] + g2_ * x2[k + a];
+            Ps[a] *= v;
+            Qs[a] += dd[k + a] / v;
+          }
+        for (; k < m; k++) {
+          const D v = v0[k] + g_ * x1[k] + g2_ * x2[k];
+          Ps[0] *= v;
+          Qs[0] += dd[k] / v;
         }
-        r += Q;
+        const D P = (Ps[0] * Ps[1]) * (Ps[2] * Ps[3]);
+        r += (Qs[0] + Qs[1]) + (Qs[2] + Qs[3]);
         if (P > 1e-290 && P < 1e290)
           r += xlog(P);
         else
@@ -1164,7 +1130,7 @@ struct Data {
   }
   // per-variant noise removed by belief propagation on the tree: what the neighbours add is expressed as one equivalent
   // observation per variant, residual y_j with noise Ne_j in place of kv_j with noise Nr_j
-  void denoise(const Par& t) {
+  WIDE void denoise(const Par& t) {
     const D A2 = SQA * t.a * t.a, N2 = 0.25 * SQN * t.nug * t.nug;
     for (int i = 0; i < p; i++) {
       const int j = ord[i];
@@ -1290,7 +1256,7 @@ struct Data {
   // Bayes factor of one more signal at j, averaged over the LD-error level: density of the residual with a signal over density
   // without, both (1 - pu) x "the reference is right about j" + pu x "it overstates the LD of j with the causal set by an unknown
   // factor". loads: what the densities are made of; own noise is replaced by what the neighbours leave of it
-  void loads(bool all = true) {
+  WIDE void loads(bool all = true) {
     const Par t = par();
     const D *kw = kv.data(), *hw = hv.data(), *hh = h.data(), *bo = bt.data(), *ow = nest ? dim.data() : own.data(), *qq = q.data(), *ab = ba.data(),
             *m = mu.data(), *zz = z.data();
@@ -1355,7 +1321,7 @@ struct Data {
   bool judged(int j) const { return kind[j] == KNOWN || (kind[j] == FILLED && !mute[j]); } // may be an outlier
   // bound: no log Bayes factor of j exceeds max(ub_j x (1 + stretch(i)), un_j) at level i. ub: "the reference is right", at the
   // most probable level; un: "it is not"
-  void bound() {
+  WIDE void bound() {
     top = 0;
     if (K)
       for (int i = 1; i < G.nP; i++)
@@ -1365,7 +1331,7 @@ struct Data {
     const D *c0 = C0.data(), *c1 = C1.data(), *ne = Ne.data(), *y2 = Y2.data(), *m = mu.data(), *zz = z.data();
     D *b = ub.data(), *u = un.data();
     D R = 0;
-#if defined(_OPENMP) && !defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__) // needs -fopenmp-simd
 #pragma omp simd reduction(max : R)
 #endif
     for (int j = 0; j < p; j++) {
@@ -1375,7 +1341,7 @@ struct Data {
     }
     if (att) {
       const D *hh = h.data(), *ow = own.data();
-#if defined(_OPENMP) && !defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__) // needs -fopenmp-simd
 #pragma omp simd
 #endif
       for (int j = 0; j < p; j++) {
@@ -1418,7 +1384,7 @@ struct Data {
     return x;
   }
   // exact: log of the sum over the levels lv of weight x Bayes factor, for the variants J
-  void exact(const int* J, int n, bool share = false) {
+  WIDE void exact(const int* J, int n, bool share = false) {
     D* x[14];
     for (int a = 0; a < 14; a++) x[a] = &pack[(size_t)a * p];
     const D *c0_ = C0.data(), *c1_ = C1.data(), *nr_ = Nr.data(), *ne_ = Ne.data(), *y2_ = Y2.data(), *ka_ = kap.data(),
@@ -1450,7 +1416,7 @@ struct Data {
         hj[i] = h[J[i]];
         ex[i] = own[J[i]];
       }
-#if defined(_OPENMP) && !defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__) // needs -fopenmp-simd
 #pragma omp simd
 #endif
       for (int j = 0; j < n; j++) {
@@ -1461,7 +1427,7 @@ struct Data {
     }
     for (int i : lv) {
       const D W = K ? lw[i] : 0, f = K ? G.phi[i] : 0;
-#if defined(_OPENMP) && !defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__) // needs -fopenmp-simd
 #pragma omp simd
 #endif
       for (int j = 0; j < n; j++) {
@@ -1486,7 +1452,7 @@ struct Data {
               o = l1_[j] - right;
       Gn[i] = att ? 1 / (1 + xexp(o > 700 ? 700 : o < -700 ? -700 : o)) : 1;
     }
-#if defined(_OPENMP) && !defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__) // needs -fopenmp-simd
 #pragma omp simd
 #endif
     for (int j = 0; j < n; j++) S[j] = M[j] + xlog(most(S[j], 1e-300));
@@ -1514,7 +1480,7 @@ struct Data {
       auto add = [&](int x) {
         if (x == j ? !has[x] : on[x] == 0) return;
         const D v0 = evar(x, t), l = el[x], e2 = ed[x] * ed[x];
-#if defined(_OPENMP) && !defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__) // needs -fopenmp-simd
 #pragma omp simd
 #endif
         for (int i = 0; i < nP; i++) {
@@ -2014,7 +1980,7 @@ struct Chain {
     if (enough > NONE) {
       D G = NONE, y = 0;
       for (int j = 0; j < p; j++) G = most(G, o[j]);
-#if defined(_OPENMP) && !defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__) // needs -fopenmp-simd
 #pragma omp simd reduction(+ : y)
 #endif
       for (int j = 0; j < p; j++) y += xexp(o[j] - G);
@@ -2471,7 +2437,7 @@ static void jacobi(int m, vector<D>& A, vector<D>& U) {
 // tree, CORE mean LD scores long; a halo has HALO.
 static D dot(const D* a, const D* b, int n) {
   D t = 0;
-#if defined(_OPENMP) && !defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__) // needs -fopenmp-simd
 #pragma omp simd reduction(+ : t)
 #endif
   for (int j = 0; j < n; j++) t += a[j] * b[j];
@@ -2550,7 +2516,7 @@ struct Tile {
             for (int j = j0; j < j_lim; j++) {
               const D* b = Xc_d.data() + (size_t)j * m_ref;
               D s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-#if defined(_OPENMP) && !defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__) // needs -fopenmp-simd
 #pragma omp simd reduction(+ : s0, s1, s2, s3)
 #endif
               for (int k_ = 0; k_ < m_ref; k_++) {
@@ -2569,7 +2535,7 @@ struct Tile {
               for (int j = j0; j < j_lim; j++) {
                 const D* bj = Xc_d.data() + (size_t)j * m_ref;
                 D s_ = 0;
-#if defined(_OPENMP) && !defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__) // needs -fopenmp-simd
 #pragma omp simd reduction(+ : s_)
 #endif
                 for (int k_ = 0; k_ < m_ref; k_++) s_ += ai[k_] * bj[k_];
@@ -2671,6 +2637,8 @@ struct Tile {
     }
   }
 };
+// threads for n items: no more than asked for, or than there are processors if nothing was asked for
+static int threads(int asked, int n) { return std::max(1, std::min(asked > 0 ? asked : (int)std::max(1u, std::thread::hardware_concurrency()), n)); }
 struct Bulk {
   Data& x;
   const D* post;
@@ -2723,13 +2691,7 @@ struct Bulk {
     }
     const int nt = (int)tile_C.size();
     vector<std::optional<Tile>> built(nt);
-    [[maybe_unused]] const int nt_omp = n_threads > 0 ? std::min(n_threads, nt) : nt;
-#ifdef _OPENMP
-#pragma omp parallel for num_threads(nt_omp) schedule(dynamic) if (nt > 1 && nt_omp > 1)
-#endif
-    for (int t = 0; t < nt; t++) {
-      built[t].emplace(x, std::move(tile_C[t]), tile_core[t], lb / largest, lb, level);
-    }
+    Team(threads(n_threads, nt)).each(nt, [&](int t, int) { built[t].emplace(x, std::move(tile_C[t]), tile_core[t], lb / largest, lb, level); });
     tiles.reserve(nt);
     for (int t = 0; t < nt; t++) tiles.push_back(std::move(*built[t]));
     for (const Gap& g : x.ld.gaps)
@@ -3023,7 +2985,7 @@ struct Bulk {
     }
   }
   // gain of extra variance in a tile (e: squared residuals) for every background size and LD-error level
-  void gain(const Tile& t, const D* e, const D* load, D T, D* sum) {
+  WIDE void gain(const Tile& t, const D* e, const D* load, D T, D* sum) {
     const int nP = x.G.nP, m = t.m;
     buf.resize(m);
     D* l = buf.data();
@@ -3038,9 +3000,15 @@ struct Bulk {
           const D V = 1 + t.own[j] + w * t.lam[j] + phi * (T_ + load[j] + w * t.lam[j]);
           l[j] = 0.5 * (e[j] * (1 - 1 / V) - t.c[j] * xlog(V));
         }
-        D s = 0;
-        for (int j = 0; j < m; j++) s += l[j];
-        sum[(size_t)i * nP + c] += s;
+        D s[4] = {0, 0, 0, 0}; // in four parts, whatever the width of a vector
+        int j = 0;
+        for (; j + 4 <= m; j += 4)
+#if defined(__GNUC__) && !defined(__clang__) // needs -fopenmp-simd
+#pragma omp simd
+#endif
+          for (int a = 0; a < 4; a++) s[a] += l[j + a];
+        for (; j < m; j++) s[0] += l[j];
+        sum[(size_t)i * nP + c] += (s[0] + s[1]) + (s[2] + s[3]);
       }
   }
   // R^2 at all signals of a causal set: sums over the measured variants, whose background it is
@@ -3266,7 +3234,7 @@ struct Tiles {
             #endif
             for(int j=0;j<columns;++j){
                 const Real u=Y[size_t(j)*r+k],v=Y[size_t(j)*r+k+1];
-#if defined(_OPENMP) && !defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__) // needs -fopenmp-simd
                 #pragma omp simd
 #endif
                 for(int i=0;i<width;++i){
@@ -3323,13 +3291,13 @@ struct Work {
     // unique heaviest incident edges form stars and may be contracted.
     void star(int id,int a,int b,const Real* w){
         Real v=0.;
-#if defined(_OPENMP) && !defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__) // needs -fopenmp-simd
         #pragma omp simd reduction(max:v)
 #endif
         for(int i=0;i<b;++i)if(w[i]>v)v=w[i];
         if(v==0.)return;
         int j=b;
-#if defined(_OPENMP) && !defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__) // needs -fopenmp-simd
         #pragma omp simd reduction(min:j)
 #endif
         for(int i=0;i<b;++i)if(v==w[i]&&i<j)j=i;
@@ -3337,7 +3305,7 @@ struct Work {
         Real* dst=tab.data()+size_t(j)*b;
         int* arg=via.data()+size_t(j)*b;
         // Suffix IDs arrive in increasing order, including on ties.
-#if defined(_OPENMP) && !defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__) // needs -fopenmp-simd
         #pragma omp simd
 #endif
         for(int i=0;i<b;++i)if(w[i]>dst[i]){dst[i]=w[i];arg[i]=id;}
@@ -3471,6 +3439,11 @@ void* causal_block_chain(const Input* in, const Grids* gr, int nD, const Model* 
   return new Chain(in, gr, nD, *m, lpw, rate, Kmax, seed);
 }
 void causal_block_chain_close(void* c) { delete (Chain*)c; }
+void causal_block_tidy() { // gives freed memory back to the system: glibc keeps it, and a run can free hundreds of megabytes
+#ifdef __GLIBC__
+  malloc_trim(0);
+#endif
+}
 void* causal_block_run(void* chain, int nb, int ns, D* pip, D* own, D* Kh, D* info, D* sf, D* hp, D* beta_sum, D* elbo_sum) {
   Chain& x = *(Chain*)chain;
   Out* o = new Out;
@@ -3494,11 +3467,7 @@ void* causal_block_run(void* chain, int nb, int ns, D* pip, D* own, D* Kh, D* in
 }
 void causal_block_start(void** chain, int n, int m, int nb, int n_threads) {
   vector<Chain::State> own(n);
-  [[maybe_unused]] const int nt_omp = n_threads > 0 ? std::min(n_threads, n) : n;
-#ifdef _OPENMP
-#pragma omp parallel for num_threads(nt_omp) schedule(static) if (n > 1 && nt_omp > 1)
-#endif
-  for (int c = 0; c < n; c++) {
+  Team(threads(n_threads, n)).each(n, [&](int c, int) {
     Chain& x = *(Chain*)chain[c];
     for (int i = 0; i < m; i++) {
       x.load(Chain::State());
@@ -3561,7 +3530,7 @@ void causal_block_start(void** chain, int n, int m, int nb, int n_threads) {
       }
       if (i == 0 || s.L > own[c].L) own[c] = std::move(s);
     }
-  }
+  });
   int b = 0;
   for (int c = 1; c < n; c++)
     if (own[c].L > own[b].L) b = c;
@@ -3718,6 +3687,19 @@ void causal_block_match(int n, int L, const D* near, const int* sw, int* to) {
     a = b;
   }
 }
+// sum of the rows of a sparse matrix that `on` chooses, in units of 2^-44, so that rows can be taken out again without a rest. sign: 1 or -1
+void causal_block_rows_sum(int n, const int* ptr, const int* ix, const float* val, const signed char* on, int64_t sign, int64_t* sum) {
+  for (int r = 0; r < n; r++)
+    if (on[r])
+      for (int k = ptr[r]; k < ptr[r + 1]; k++) sum[ix[k]] += sign * std::llrint((D)val[k] * 0x1p44);
+}
+void causal_block_rows_dot(int n, const int* ptr, const int* ix, const float* val, const D* x, D* out) {
+  for (int r = 0; r < n; r++) {
+    D s = 0;
+    for (int k = ptr[r]; k < ptr[r + 1]; k++) s += (D)val[k] * x[ix[k]];
+    out[r] = s;
+  }
+}
 void causal_block_subsets(int n, const D* x, D* mean, D* act) {
   Subsets s(n);
   *mean = s.mean(x);
@@ -3740,13 +3722,6 @@ void causal_block_probe(const Input* in, const Grids* gr, const Model* m, const 
   for (int j = 0; j < x.p; j++) J[j] = j;
   x.exact(J.data(), x.p);
   std::copy(x.lbf.begin(), x.lbf.end(), lbf);
-}
-int32_t apsidal_has_openmp() {
-#ifdef _OPENMP
-  return 1;
-#else
-  return 0;
-#endif
 }
 
 // O(N) linear argmax per pre-sorted sweep group (exact replacement for np.lexsort((-x, sw))[first] in Signals.sets).
@@ -3788,21 +3763,12 @@ int causal_block_tree_factored_exact(int n,int rank,const double* X,const double
         int B=std::min(block,n),groups=1+(n-1)/B,T=std::min(threads,groups);
         vector<Work> workers;workers.reserve(T);
         for(int i=0;i<T;++i)workers.emplace_back(R,B);
-        int failure=0;
-#ifdef _OPENMP
-        #pragma omp parallel for num_threads(T) schedule(dynamic) reduction(max:failure)
-#endif
-        for(int j=0;j<groups;++j){
-            int a=j*B;
-            try{workers[
-#ifdef _OPENMP
-omp_get_thread_num()
-#else
-0
-#endif
-].consume(a,std::min(B,n-a));}
+        std::atomic<int> failure{0};
+        Team(T).each(groups,[&](int j,int me){
+            const int a=j*B;
+            try{workers[me].consume(a,std::min(B,n-a));}
             catch(...){failure=3;}
-        }
+        });
         if(failure)return failure;
         Certificate& total=workers[0].certificate;
         std::fill_n(trace,8,0);

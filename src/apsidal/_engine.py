@@ -14,6 +14,7 @@ from scipy.optimize import linear_sum_assignment
 from scipy.special import log_ndtr
 from scipy.sparse.linalg import LinearOperator
 
+from ._spectral import read_matrix
 from ._native import _B, _D, _F, _I, _L, _V, _Grids, _Input, _Model, get_library, native_available
 
 # Default nuisance integration grids (shared identically by C++20 and pure-Python CausalBlockSampler).
@@ -152,7 +153,7 @@ class Reference:
             self.p = C.shape[0]
             self.csr = C
         else:
-            M = np.asarray(R, dtype=np.float64)
+            M = read_matrix(R)
             if M.ndim != 2 or M.shape[0] != M.shape[1] or M.shape[0] < 1:
                 raise ValueError(f"R must be a non-empty square 2D array, got shape {M.shape}")
             if p is not None and M.shape[0] != p:
@@ -472,8 +473,9 @@ class Reference:
 class Signals:
     """Location posterior of every sampled signal in every sweep and the credible sets they imply."""
 
-    def __init__(self, refs: list[Reference], order: np.ndarray, dup_group: np.ndarray, sym_group: np.ndarray):
+    def __init__(self, refs: list[Reference], order: np.ndarray, dup_group: np.ndarray, sym_group: np.ndarray, native: bool = True):
         self.refs = refs
+        self.native = native and native_available()
         self.order = order
         self.dup_group = dup_group
         self.sym_group = sym_group
@@ -483,6 +485,8 @@ class Signals:
         self.near: dict[int, tuple[np.ndarray, list[np.ndarray]]] = {}
         self.n = 0
         p = len(order)
+        self.count = 0  # of rows
+        self.sum = np.zeros(p, dtype=np.int64)  # of all rows, see _add()
         self.same: sp.csr_matrix | None = None
         if sym_group.max() + 1 < p:
             _, count = np.unique(sym_group, return_counts=True)
@@ -504,7 +508,10 @@ class Signals:
     def add(self, rows: sp.csr_matrix, sweep: np.ndarray, n: int) -> None:
         if self.same is not None:
             rows = rows @ self.same
-        self.rows.append(rows)
+        rows.data = rows.data.astype(np.float32)
+        self.rows.append(rows)  # never joined: there may be millions of entries
+        self._add(self.sum, np.r_[np.zeros(self.count, dtype=bool), np.ones(rows.shape[0], dtype=bool)])
+        self.count += rows.shape[0]
         self.sweep.append(sweep + self.n)
         self.batch.append((self.n, self.n + n))
         self.n += n
@@ -519,8 +526,32 @@ class Signals:
                 r2 += r * r / len(self.refs)
             self.near[l] = (r2, [])
         r2, done = self.near[l]
-        done += [rows @ r2 for rows in self.rows[len(done) :]]
+        for rows in self.rows[len(done) :]:
+            out = np.empty(rows.shape[0], dtype=np.float64)
+            if self.native:
+                library().causal_block_rows_dot(rows.shape[0], _i(rows.indptr), _i(rows.indices), rows.data.ctypes.data_as(_F), _d(r2), _d(out))
+            else:
+                out[:] = rows @ r2
+            done.append(out)
         return np.concatenate(done)
+
+    def _add(self, total: np.ndarray, chosen: np.ndarray, sign: int = 1) -> np.ndarray:
+        """total plus (sign 1) or minus (sign -1) the chosen rows, in units of 2^-44: what is added and taken out again leaves no rest."""
+        start = 0
+        for rows in self.rows:
+            on = chosen[start : start + rows.shape[0]]
+            start += rows.shape[0]
+            if not on.any():
+                continue
+            if self.native:
+                library().causal_block_rows_sum(
+                    rows.shape[0], _i(rows.indptr), _i(rows.indices), rows.data.ctypes.data_as(_F), _b(on), sign,
+                    total.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                )
+            else:
+                units = sp.csr_matrix((np.rint(rows.data.astype(np.float64) * 2.0**44).astype(np.int64), rows.indices, rows.indptr), shape=rows.shape)
+                total += sign * (on.astype(np.int64) @ units)
+        return total
 
     def _set(self, a: np.ndarray, level: float) -> np.ndarray:
         q = np.argsort(-a, kind="stable")
@@ -560,11 +591,11 @@ class Signals:
             "location": a / max(total, 1e-300),
         }, C
 
-    def sets(self, level: float = 0.95, use_native: bool = True) -> tuple[list[dict[str, Any]], list[tuple[float, float]]]:
+    def sets(self, level: float = 0.95) -> tuple[list[dict[str, Any]], list[tuple[float, float]]]:
         if not self.rows:
             return [], []
-        A = sp.vstack(self.rows, format="csr")
         sw = np.concatenate(self.sweep).astype(np.int32)
+        unit = 2.0**-44 / self.n
         N = len(sw)
         free = np.ones(N, dtype=bool)
         out: list[dict[str, Any]] = []
@@ -576,14 +607,15 @@ class Signals:
         # twice as many places to gather signals around as any sweep has signals; 24 for up to 12 of them
         leads = max(24, 2 * int(np.diff(np.r_[first, N]).max()))
         out_buf = np.empty(n_groups, dtype=np.int32)
-        _lib = library() if (use_native and native_available()) else None
+        _lib = library() if self.native else None
+
+        def chosen(m: np.ndarray) -> np.ndarray:
+            on = np.zeros(N, dtype=bool)
+            on[m] = True
+            return on
 
         def weight(m: np.ndarray) -> np.ndarray:
-            if m.dtype == np.bool_:
-                return np.asarray(m.astype(np.float64) @ A, dtype=np.float64).ravel() / self.n
-            v_m = np.zeros(N, dtype=np.float64)
-            v_m[m] = 1.0
-            return np.asarray(v_m @ A, dtype=np.float64).ravel() / self.n
+            return self._add(np.zeros(len(self.order), dtype=np.int64), chosen(m)) * unit
 
         def closest(near: np.ndarray, mask: np.ndarray) -> np.ndarray:
             if _lib is not None:
@@ -604,12 +636,15 @@ class Signals:
         L_idx: list[int] = []
         near_list: list[np.ndarray] = []
         open_ = free.copy()
+        left = self.sum.copy()
         while open_.any() and len(L_idx) < leads:
-            l = int(np.argmax(weight(open_)))
+            l = int(np.argmax(left))
             x = self._near(l)
             L_idx.append(l)
             near_list.append(x)
-            open_[closest(x, open_)] = False
+            m = closest(x, open_)
+            open_[m] = False
+            self._add(left, chosen(m), -1)
         Q = _f(np.array(near_list).T)
         to = np.zeros(N, dtype=np.int32)
         if _lib is not None:
@@ -634,8 +669,9 @@ class Signals:
             out.append(s)
             free[m] = False
 
+        left = self._add(self.sum.copy(), ~free, -1)
         while free.any():
-            w = weight(free)
+            w = left * unit
             todo = w > 1e-4
             best = None
             for _ in range(leads):
@@ -660,6 +696,7 @@ class Signals:
             s, _ = self._report(l, a, total, level)
             out.append(s)
             free[m] = False
+            self._add(left, chosen(m), -1)
 
         return out, mass
 
@@ -1661,7 +1698,7 @@ def _finemap_engine_python(
     lp_var += math.log(max(p, 1))
 
     # Build shared Signals extractor (EXACT same class as C++ path, with dup_group + sym_group boundary expansion!)
-    sig = Signals(refs, order, dup_group, sym_group)
+    sig = Signals(refs, order, dup_group, sym_group, native=False)
     n_chains = max(int(chains), 1)
     # Use clean, fast sweep schedule with exact same burn/sample/stopping structure
     n_burn = max(min(int(burn), 35), 25)
@@ -2068,7 +2105,7 @@ def _finemap_engine_python(
         l_null_0_cnt += 1
 
     T = max(float(total_kept), 1.0)
-    sets, _ = sig.sets(level=float(coverage), use_native=False)
+    sets, _ = sig.sets(level=float(coverage))
     even = (lambda x: x) if sig.same is None else (lambda x: x @ sig.same)
     pip_e = np.clip(even(pip)[back] / T, 0.0, 1.0)
     act_e = np.clip(even(act)[:, back] / T, 0.0, 1.0)
@@ -2527,67 +2564,38 @@ def finemap_engine(
 
         _STOP_LEVEL = 0.95
         _n_ch = len(state)
-        _ex = ThreadPoolExecutor(max_workers=_n_ch) if (_n_ch > 1 and (n_threads is None or int(n_threads) > 1)) else None
+        _ex = ThreadPoolExecutor(max_workers=min(_n_ch, int(n_threads or _n_ch))) if (_n_ch > 1 and (n_threads is None or int(n_threads) > 1)) else None
         rounds = 0
         while True:
             b_cur = burn if rounds == 0 else 0
-            if _ex is not None:
-                bufs = [
-                    (
-                        np.zeros_like(pip), np.zeros_like(act), np.zeros_like(Kh),
-                        np.zeros_like(info), np.zeros_like(flags), np.zeros_like(err),
-                        np.zeros_like(beta_sum), np.zeros_like(elbo_sum),
-                    )
-                    for _ in range(_n_ch)
-                ]
-                futs = [
-                    _ex.submit(
-                        L.causal_block_run, state[ci], b_cur, block,
-                        _d(bufs[ci][0]), _d(bufs[ci][1]), _d(bufs[ci][2]),
-                        _d(bufs[ci][3]), _d(bufs[ci][4]), _d(bufs[ci][5]),
-                        _d(bufs[ci][6]), _d(bufs[ci][7]),
-                    )
-                    for ci in range(_n_ch)
-                ]
-                runs = [_V(fut.result()) for fut in futs]
-                for ci, run in enumerate(runs):
-                    pip += bufs[ci][0]
-                    act += bufs[ci][1]
-                    Kh += bufs[ci][2]
-                    info += bufs[ci][3]
-                    flags += bufs[ci][4]
-                    err += bufs[ci][5]
-                    beta_sum += bufs[ci][6]
-                    elbo_sum += bufs[ci][7]
-                    m = np.zeros(2, dtype=np.int32)
-                    L.causal_block_size(run, _i(m))
-                    sw = np.zeros(max(int(m[0]), 1), dtype=np.int32)
-                    ptr = np.zeros(int(m[0]) + 1, dtype=np.int32)
-                    ix = np.zeros(max(int(m[1]), 1), dtype=np.int32)
-                    vl = np.zeros(max(int(m[1]), 1), dtype=np.float32)
-                    L.causal_block_take(run, _i(sw), _i(ptr), _i(ix), vl.ctypes.data_as(_F))
-                    sig.add(sp.csr_matrix((vl[: m[1]].astype(np.float64), ix[: m[1]], ptr), shape=(int(m[0]), p)), sw[: m[0]], block)
-            else:
-                for c in state:
-                    run = _V(L.causal_block_run(
-                        c, b_cur, block, _d(pip), _d(act), _d(Kh), _d(info), _d(flags), _d(err), _d(beta_sum), _d(elbo_sum)
-                    ))
-                    m = np.zeros(2, dtype=np.int32)
-                    L.causal_block_size(run, _i(m))
-                    sw = np.zeros(max(int(m[0]), 1), dtype=np.int32)
-                    ptr = np.zeros(int(m[0]) + 1, dtype=np.int32)
-                    ix = np.zeros(max(int(m[1]), 1), dtype=np.int32)
-                    vl = np.zeros(max(int(m[1]), 1), dtype=np.float32)
-                    L.causal_block_take(run, _i(sw), _i(ptr), _i(ix), vl.ctypes.data_as(_F))
-                    sig.add(sp.csr_matrix((vl[: m[1]].astype(np.float64), ix[: m[1]], ptr), shape=(int(m[0]), p)), sw[: m[0]], block)
+            sums = (pip, act, Kh, info, flags, err, beta_sum, elbo_sum)
+
+            def one(c: Any) -> tuple[Any, list[np.ndarray]]:
+                own = [np.zeros_like(a) for a in sums]
+                return _V(L.causal_block_run(c, b_cur, block, *(_d(a) for a in own))), own
+
+            # every chain has sums of its own, so that the order of adding up does not depend on the number of threads
+            for run, own in (map if _ex is None else _ex.map)(one, state):
+                for a, b in zip(sums, own):
+                    a += b
+                m = np.zeros(2, dtype=np.int32)
+                L.causal_block_size(run, _i(m))
+                sw = np.zeros(max(int(m[0]), 1), dtype=np.int32)
+                ptr = np.zeros(int(m[0]) + 1, dtype=np.int32)
+                ix = np.zeros(max(int(m[1]), 1), dtype=np.int32)
+                vl = np.zeros(max(int(m[1]), 1), dtype=np.float32)
+                L.causal_block_take(run, _i(sw), _i(ptr), _i(ix), vl.ctypes.data_as(_F))
+                sig.add(sp.csr_matrix((vl[: m[1]], ix[: m[1]], ptr), shape=(int(m[0]), p)), sw[: m[0]], block)
             rounds += 1
             if rounds < min_rounds:
                 continue
-            _, mass = sig.sets(level=_STOP_LEVEL, use_native=True)
+            _, mass = sig.sets(level=_STOP_LEVEL)
             if rounds >= max_rounds or not any(abs(m_v - _STOP_LEVEL) < tol * se + 1e-3 for m_v, se in mass if m_v > 0.5):
                 break
 
-        sets, _ = sig.sets(level=float(coverage), use_native=True)
+        if _ex is not None:
+            _ex.shutdown(wait=True)  # its threads are done before the next step starts its own
+        sets, _ = sig.sets(level=float(coverage))
         T = float(rounds * int(chains) * block)
         even = (lambda x: x) if sig.same is None else (lambda x: x @ sig.same)
         pip = even(pip)
@@ -2606,13 +2614,17 @@ def finemap_engine(
             for s in sets:
                 s["support"] = float(held(s["location"]))
             sets, withheld = [s for s in sets if s["support"] >= 0.5], [s for s in sets if s["support"] < 0.5]
-            A_all = sp.vstack(sig.rows, format="csr") if sig.rows else sp.csr_matrix((0, p), dtype=np.float64)
-            if A_all.shape[0] > 0:
-                kept = np.maximum(pip - A_all.T @ (1.0 - held(A_all)), 0.0)
+            if any(rows.shape[0] for rows in sig.rows):
+                lost = np.zeros(p, dtype=np.float64)
+                for rows in sig.rows:
+                    lost += (1.0 - held(rows)) @ rows
+                kept = np.maximum(pip - lost, 0.0)
                 ratio_k = kept / np.maximum(pip, 1e-300)
                 act = act * ratio_k[None, :]
                 beta_sum = beta_sum * ratio_k[None, :]
                 pip = kept
+        sig.rows.clear()
+        sig.near.clear()
     finally:
         if _ex is not None:
             _ex.shutdown(wait=True)
@@ -2620,6 +2632,7 @@ def finemap_engine(
             L.causal_block_chain_close(ch)
         for h_r in open_refs:
             L.causal_block_close(h_r)
+        L.causal_block_tidy()
 
     pip_out = np.clip(pip[back] / T, 0.0, 1.0)
     act_out = np.clip(act[:, back] / T, 0.0, 1.0)

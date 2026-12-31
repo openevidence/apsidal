@@ -11,20 +11,18 @@
 // sampling importance resampling). Hotter chains (L to a power below 1) keep the sampler from getting stuck.
 #include <algorithm>
 #include <cmath>
-#ifdef _OPENMP
-#include <omp.h>
-#endif
+#include "threads.hpp"
+#include "vec.hpp"
 #include <cstdint>
 #include <cstring>
 #include <numeric>
 #include <vector>
 namespace apsidal_insample {
-typedef double D;
 typedef float F;
 using std::vector;
 static constexpr int KM = 128, MM = 16; // most causal variants, most scales
 static constexpr D NEVER = -1e300;
-static inline D exd(D x) { return x < -700.0 ? 0.0 : std::exp(x); }
+INLINE D exd(D x) { return x < -700.0 ? 0.0 : xexp(x); }
 struct Rng {
   uint64_t s[4];
   explicit Rng(uint64_t x) {
@@ -81,6 +79,15 @@ static inline D dot(const F* a, const F* b, int n) {
   for (int k = 0; k < n; k++) t += (D)a[k] * (D)b[k];
   return t;
 }
+WIDE static D dot(const D* a, const D* b, int n) { // in eight parts, so that it is fast on every machine and has the same rounding
+  D t[8] = {0};
+  int k = 0;
+  for (; k + 8 <= n; k += 8)
+    for (int i = 0; i < 8; i++) t[i] += a[k + i] * b[k + i];
+  D s = ((t[0] + t[1]) + (t[2] + t[3])) + ((t[4] + t[5]) + (t[6] + t[7]));
+  for (; k < n; k++) s += a[k] * b[k];
+  return s;
+}
 // some of the variants, with their correlations to those that carry a signal
 struct View {
   int p = 0;
@@ -95,6 +102,7 @@ struct View {
 struct Problem {
   int n, p, M, Kmax, own;
   const F* X; // n > 0: p x n genotypes, rows of length 1; n = 0: p x p correlations
+  const D* wide; // the genotypes in double precision instead of X, or null: gives the correlations that a matrix of them would hold
   D N;        // independent directions
   const D *z, *lw, *info; // z-scores; log w, scale by scale; information on the effect of a variant relative to a z-score of variance 1: its prior variance is v x info
   vector<D> v, lpk; // scales; log P(K)
@@ -103,7 +111,11 @@ struct Problem {
   bool full = true;      // look at all variants
   vector<int> where, out; // place of a variant in the core, or -1 - its place among those outside
   vector<D> cum, lq;      // of those outside: cumulated probability to be drawn, log of the expected number of draws
-  D corr(int i, int j) const { return i == j ? 1.0 : n ? dot(X + (size_t)i * n, X + (size_t)j * n, n) : (D)X[(size_t)i * p + j]; }
+  D corr(int i, int j) const {
+    if (i == j) return 1.0;
+    if (wide) return (D)(F)(std::rint(dot(wide + (size_t)i * n, wide + (size_t)j * n, n) * 1e11) / 1e11);
+    return n ? dot(X + (size_t)i * n, X + (size_t)j * n, n) : (D)X[(size_t)i * p + j];
+  }
   void open(View& V, const vector<int>& id) const {
     V = View();
     V.p = (int)id.size();
@@ -199,7 +211,7 @@ struct Chain {
   }
   View& view() { return P.full ? all_v : core_v; }
   D size(int k) const { return P.v[m[k]] * P.info[g[k]]; }
-  bool fresh() { // all of this from the set
+  WIDE bool fresh() { // all of this from the set
     View& V = view();
     const int p = V.p;
     res = V.z;
@@ -242,7 +254,7 @@ struct Chain {
     return true;
   }
   // log weights of the places of a view by scale, from the residuals and the variance left
-  void weigh(View& V) const {
+  WIDE void weigh(View& V) const {
     const int p = V.p, M = P.M;
     const D left = 1 / std::max(P.N - Q0, 1e-6 * P.N), hN = 0.5 * P.N * beta, hb = 0.5 * beta;
     for (int from = 0; from < p; from += 256) {
@@ -258,8 +270,7 @@ struct Chain {
 #endif
         for (int j = 0; j < len; j++) {
           const D x = rb[j] * rb[j] / (vb[j] + iv * in[j]) * left, y = x < 0.999999 ? x : 0.999999;
-          const D s = -std::log1p(-y);
-          o[j] = lw[j] - hb * std::log1p(v * vb[j] / in[j]) + hN * s;
+          o[j] = lw[j] - hb * xlog(1 + v * vb[j] / in[j]) - hN * xlog(1 - y);
         }
       }
     }
@@ -275,7 +286,7 @@ struct Chain {
       }
     }
   }
-  static void add_up(View& V, int M, D best, bool errors) {
+  WIDE static void add_up(View& V, int M, D best, bool errors) {
     D* t = V.T.data();
     const int p = V.p;
     std::fill(V.T.begin(), V.T.end(), 0.0);
@@ -305,7 +316,7 @@ struct Chain {
     for (int q = 0; q < P.M; q++) V.W[(size_t)q * V.p + i] = NEVER;
   }
   // weights of all places for one more variant, given the present set without its member k (-1: with all)
-  bool look(int k) {
+  WIDE bool look(int k) {
     View& V = view();
     const int p = V.p;
     K0 = 0;
@@ -406,7 +417,7 @@ struct Chain {
     *q = i;
   }
   // the set of the last look (k: the member it left out, or K) becomes the present one
-  void take_out(int k) {
+  WIDE void take_out(int k) {
     View& V = view();
     const int p = V.p;
     if (k < K) {
@@ -429,7 +440,7 @@ struct Chain {
     ll = l0;
   }
   // variant j with scale q becomes member k (K: one more) of the set of the last look
-  void put(int k, int j, int q) {
+  WIDE void put(int k, int j, int q) {
     if (k < K && g[k] == j && m[k] == q) return;
     take_out(k);
     if (k == K) K++;
@@ -799,7 +810,7 @@ extern "C" {
 // X: p x n floats, rows of length 1 (n > 0), or p x p correlations (n = 0); info: relative information per variant; lw: log w, M x p. Averages over the kept sweeps of the first chain:
 // pq (M x p: probability that a variant has an effect, by scale), eff (posterior mean effects, z-score scale), Kh (number of effects); swaps:
 // accepted changes between chains per sweep. `keep` sweeps, then twice as many until no PIP has a standard error above tol, at most `most`; run: sweeps, largest standard error
-void* insample_run(int n, int p, const float* X, const double* z, const double* info, double N, const double* lw, int M, const double* v, int Kmax, const double* lpk, int C, const double* beta, int burn,
+void* insample_run(int n, int p, const float* X, const double* wide, const double* z, const double* info, double N, const double* lw, int M, const double* v, int Kmax, const double* lpk, int C, const double* beta, int burn,
               int keep, int most, double tol, int cap, int seats, uint64_t seed, double level, double least, double link, int leads, int own, double sets_link, int n_threads, double* pq, double* eff, double* Kh, double* swaps,
               double* run) {
   using namespace apsidal_insample;
@@ -812,6 +823,7 @@ void* insample_run(int n, int p, const float* X, const double* z, const double* 
   P.M = M;
   P.Kmax = std::min(Kmax, KM - 1);
   P.X = X;
+  P.wide = wide;
   P.N = N;
   P.z = z;
   P.info = info;
@@ -833,6 +845,7 @@ void* insample_run(int n, int p, const float* X, const double* z, const double* 
   vector<D> act(p, 0);
   const bool cut = own > cap + seats;
   const int one = cut ? burn / 4 : 0, two = one + (burn - one) / 2; // first phase: only the first chain, all places. The core is chosen at its end, and once more
+  Team team(std::min(P.n_threads, C));
   for (int it = 0;; it++) {
     const bool on = it >= burn, store = on && kept % every == 0;
     if (cut && (it == one || it == two)) {
@@ -848,11 +861,7 @@ void* insample_run(int n, int p, const float* X, const double* z, const double* 
         }
     }
     const int n_run = it < one ? 1 : C;
-    [[maybe_unused]] const int nt_c = P.n_threads > 1 ? std::min(P.n_threads, n_run) : 1;
-#ifdef _OPENMP
-#pragma omp parallel for num_threads(nt_c) schedule(static) if (nt_c > 1 && n_run > 1)
-#endif
-    for (int i = 0; i < n_run; i++) {
+    team.each(n_run, [&](int i, int) {
       Chain& x = c[i];
       if (!x.fresh()) x.K = 0, x.ll = 0, x.fresh();
       for (int k = 0; k < x.K; k++) { // every member in turn is placed anew
@@ -905,7 +914,7 @@ void* insample_run(int n, int p, const float* X, const double* z, const double* 
           if (e_cur <= P.Kmax) Kh[e_cur] += 0.5;
         }
       }
-    }
+    });
     for (int i = it & 1; it >= one && i + 1 < C; i += 2) { // neighbours in temperature change places
       Chain &a = c[i], &b = c[i + 1];
       const D d = (a.beta - b.beta) * (b.ll - a.ll);

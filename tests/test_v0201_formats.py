@@ -328,9 +328,9 @@ def test_panels_know_their_allele_frequencies(tmp_path):
     X, variants = _panel(tmp_path, "a", [0.2, 0.5, 0.9], [("A", "T"), ("C", "G"), ("A", "G")], 1)
     np.testing.assert_allclose([v["eaf"] for v in variants], X.mean(axis=0) / 2)
     head = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tp\tq\tr\n"
-    (tmp_path / "x.vcf").write_text(head + "1\t5\ta\tA\tT\t.\t.\t.\tGT\t0/1\t1|1\t./.\nX\t6\tb\tA\tG\t.\t.\t.\tGT:DS\t1:0.9\t0/1:1.2\t0:0\n1\t7\tc\tA\tG\t.\t.\t.\tGT\t.\t.\t.\n")
+    (tmp_path / "x.vcf").write_text(head + "1\t5\ta\tA\tT\t.\t.\t.\tGT\t0/1\t1|1\t./.\nX\t6\tb\tA\tG\t.\t.\t.\tGT:DS\t1:0.9\t0/1:1.2\t0:0\n1\t7\tc\tA\tG\t.\t.\t.\tGT\t.\t.\t.\n1\t8\td\tA\tG\t.\t.\t.\tGT:DS\t.:1.2\t0/1:1.4\t.:.\n")
     got = [v["eaf"] for v in apsidal.read_vcf(tmp_path / "x.vcf")["variants"]]
-    np.testing.assert_allclose(got, [0.75, 2.1 / 4, np.nan])
+    np.testing.assert_allclose(got, [0.75, 2.1 / 4, np.nan, 2.6 / 4])  # last: a dosage of a call written as a single dot
 
 
 def test_the_strand_of_palindromic_variants_is_read_from_the_frequencies(tmp_path):

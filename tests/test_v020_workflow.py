@@ -147,15 +147,10 @@ def test_variant_metadata_and_finngen_gentropy_exporters(tmp_path):
 
 
 # ==============================================================================
-# Real OpenMP multi-threading in finemap_insample() & finemap_qtl()
+# Threads in finemap_insample() & finemap_qtl()
 # ==============================================================================
-def test_insample_and_qtl_openmp_multithreading(monkeypatch):
-    # (a) Static proof that apsidal_insample.cpp has real #pragma omp directives with num_threads!
-    ins_cpp = Path(apsidal.__file__).resolve().parent / "csrc/apsidal_insample.cpp"
-    cpp_txt = ins_cpp.read_text(encoding="utf-8")
-    assert "#pragma omp" in cpp_txt and "num_threads" in cpp_txt, "apsidal_insample.cpp lacks OpenMP num_threads directives!"
-
-    # (b) Exact 1t == 4t parity for BOTH finemap_insample and finemap_qtl + finemap_qtl_batch!
+def test_insample_and_qtl_multithreading(monkeypatch):
+    # Exact 1t == 4t parity for BOTH finemap_insample and finemap_qtl + finemap_qtl_batch!
     rg = np.random.default_rng(200103)
     p = 80
     R = _ar_ld(p, 0.75)
@@ -204,16 +199,15 @@ def test_insample_and_qtl_openmp_multithreading(monkeypatch):
 
 
 # ==============================================================================
-# Strict num_threads in apsidal_core.cpp + parallel finemap_batch & coloc_batch
+# Threads in finemap(), finemap_batch() & coloc_batch()
 # ==============================================================================
-def test_core_omp_num_threads_and_parallel_batch():
-    core_cpp = Path(apsidal.__file__).resolve().parent / "csrc/apsidal_core.cpp"
-    cpp_txt = core_cpp.read_text(encoding="utf-8")
-    # Every `#pragma omp parallel` in apsidal_core.cpp MUST carry an explicit `num_threads(` clause!
-    omp_lines = [ln.strip() for ln in cpp_txt.splitlines() if "#pragma omp parallel" in ln]
-    assert len(omp_lines) >= 2
-    for ln in omp_lines:
-        assert "num_threads(" in ln, f"Unbounded OpenMP loop missing num_threads(...): {ln}"
+def test_finemap_and_batches_do_not_depend_on_the_threads():
+    R = np.kron(np.eye(3), _ar_ld(100, 0.9))
+    z = 7.0 * R[:, 50] - 6.0 * R[:, 220] + np.linalg.cholesky(R) @ np.random.default_rng(3).standard_normal(300)
+    one = apsidal.finemap(z, R, seed=1, n_threads=1)
+    for n in (2, 3, 5):
+        res = apsidal.finemap(z, R, seed=1, n_threads=n)
+        assert np.array_equal(res.pip, one.pip) and np.array_equal(res.beta_mean, one.beta_mean) and len(one.credible_sets) == 2
 
     # Parallel finemap_batch & coloc_batch parity: n_threads=1 == n_threads=4 literal 0.000e+00!
     rg = np.random.default_rng(200104)

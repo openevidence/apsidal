@@ -242,7 +242,7 @@ def read_vcf(path: str | os.PathLike[str]) -> dict[str, Any]:
             copies = np.full(n_s, 2.0)
             for i, cell in enumerate(parts[9:]):
                 sub = cell.split(":")
-                if 0 <= gt_idx < len(sub):
+                if 0 <= gt_idx < len(sub) and sub[gt_idx] not in (".", ""):  # one dot does not tell the ploidy
                     copies[i] = 1.0 + sub[gt_idx].count("|") + sub[gt_idx].count("/")
                 if ds_idx >= 0 and ds_idx < len(sub) and sub[ds_idx] not in (".", ""):
                     try:

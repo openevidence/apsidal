@@ -1,6 +1,17 @@
-# APSIDAL Constant Audit (v0.16.0)
+# APSIDAL Constant Audit (v0.22.0)
 
-## Executive Summary
+## Open in v0.22.0
+These constants are choices, not derived, and halving or doubling them changes results. The rest of this page gives the measurements.
+
+| Constant | Where |
+|---|---|
+| Size of the LD error `s2` = 5, prior variance of an effect `v` = 100, prior of a flipped variant `pu` = 0.01, the coupling `ratio` | `finemap()` |
+| Error levels `ERRORS`, worth of the LD `WORTH` = 1300, outlier screen at 9 | `fit_cohorts()` |
+| Distance, coding and exon priors, balance of gene length | `link_genes()` |
+
+`ERRORS` matters most: recall in patchy cohorts moves by 21 points between half and twice its value. v0.22.0 adds no constant that changes a result: sampled signals are added up in units of 2^-44, sums run in four or eight parts, and factored LD keeps as many directions as leave less than 1e-9 of the variance of every variant, the rule that was already used for matrices.
+
+## Executive Summary (v0.16.0)
 - **Python AST Numeric Literals (`src/apsidal/*.py`):** Reduced **`5,695 -> 3960`** (`-30.5%`) by retiring the legacy variational IBSS stack (`_finemap.py`, `_multi.py`, `_meta_n.py`, `_pairs.py`, `_coloc.py`) and replacing it with the unified causal-block C++20/Python engine (`13,122` total `src/apsidal/` lines vs `17,307` in `v0.14.1`):
   - `_spectral.py`: `1779` (retained Householder exact-alias spectral eigensystem & validation utilities)
   - `_engine.py`: `1461` (unified causal-block engine, pure-Python fallback, and smooth $O(p)$ Chow-Liu colocalization)

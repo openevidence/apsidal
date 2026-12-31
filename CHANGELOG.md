@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.22.0] - 2026-12-31
+
+### Changed
+- **`finemap()` is faster and needs less memory.** On one core the open benchmark takes a third less time, and its peak memory falls from about 540 to about 310 MiB. Credible sets are the same in all 2,880 regions compared; PIPs change by rounding only.
+- **`finemap_insample()` takes about 40% less time** for 300 to 1,000 variants. With `FactoredLD(X)` and more variants than people it no longer builds the correlation matrix: 8,000 variants in 500 people need about 330 MiB instead of more than 5 GB.
+- **No OpenMP.** The C++ code uses its own threads, so wheels bring no OpenMP library, and it works in processes started by `fork()`. On the Mac, a single region can now use several cores too.
+- **`finemap()` gives the same bits for one thread as for several.** They used to differ by up to 4e-15.
+- **x86-64 processors with AVX2 use it.** The library still runs on those without, with the same bits.
+- **`import apsidal` no longer loads pandas,** which only `link_genes()` needs.
+
+### Fixed
+- **`read_vcf()`:** a genotype written as a single dot next to a dosage (`.:1.2`) gave an allele frequency above 1.
+- **`finemap_batch()` warns when only some regions have annotations,** because their weights are then learned from each region alone.
+- **An `R` that can't be read as a matrix** is a `ValueError` and no longer a `TypeError`.
+
 ## [0.21.0] - 2026-12-31
 
 ### Added

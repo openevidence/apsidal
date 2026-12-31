@@ -4,7 +4,7 @@ Part of [Panbiota](https://github.com/openevidence/panbiota) — OpenEvidence's 
 
 **Statistical fine-mapping, multi-trait colocalization, single-cell eQTL mapping, and variant-to-gene linking built for mismatched LD.**
 
-APSIDAL maps likely causal genetic variants from GWAS summary statistics, multi-ancestry cohorts, or individual-level genotypes without manual tuning knobs. It runs on CPU through NumPy, SciPy, and a portable C++20/OpenMP accelerator (with an automatic pure-Python fallback).
+APSIDAL maps likely causal genetic variants from GWAS summary statistics, multi-ancestry cohorts, or individual-level genotypes without manual tuning knobs. It runs on CPU through NumPy, SciPy, and a portable multithreaded C++20 accelerator (with an automatic pure-Python fallback).
 
 ![APSIDAL fine-mapping robustness, colocalization, and null calibration](figures/fig1_finemap_robustness.png)
 
@@ -74,7 +74,7 @@ The two benchmark plates summarize APSIDAL against real `susieR` and prior basel
 - **Stronger multi-signal colocalization:** Reaches 0.893 AUROC on pooled multi-signal pairs with zero false distinct-signal calls across 1,250 colocalization null pairs.
 - **Crowded exact-LD loci & cis-eQTLs:** `finemap_insample()` reaches 82% causal recall at 50 signals per region against 36% for `susieR` (`L = 50`) with zero false sets under inflated exact-LD nulls; `finemap_qtl()` improves cis-eQTL AUPRC (0.360 vs 0.326) and credible-set coverage (96% vs 91%) with zero false sets across 150 permuted and heavy-tailed nulls.
 - **Any number of signals and cohorts:** With exact LD, `finemap()` separated nearly all of 25, 35 and 60 strong signals in simulated regions, each in its own narrow credible set. With a separate panel of 2,000 people and some flipped alleles it separated most of them, though one region in ten resolved poorly. `finemap_multi_ancestry()` was checked with up to 50 cohorts.
-- **Matrix-free large-locus support & gene linking:** Accepts dense arrays, sparse CSR matrices, `FactoredLD(X)`, and `LinearOperator` inputs across regions up to 50,000 variants using exact column-contraction spanning trees (2.8x faster tree build and 3.3x lower tree memory at 50,000 variants), and pairs fine-mapped credible sets with Noisy-OR distance-and-length-balanced gene linking.
+- **Matrix-free large-locus support & gene linking:** `finemap()` accepts dense arrays, sparse CSR matrices, `FactoredLD(X)`, and `LinearOperator` inputs across regions up to 50,000 variants using exact column-contraction spanning trees (2.8x faster tree build and 3.3x lower tree memory at 50,000 variants). `finemap_insample()` takes `FactoredLD(X)` too and never builds the matrix when there are more variants than people: 25,000 variants in 500 people take about 2 seconds and 0.8 GB. Credible sets go on to Noisy-OR distance-and-length-balanced gene linking.
 
 ![Causal variants found, credible-set coverage, AUPRC, and runtime for finemap_qtl, finemap_insample, and Panel](figures/fig3_insample_qtl_benchmarks.png)
 

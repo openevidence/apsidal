@@ -81,6 +81,8 @@ def _bind_library(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.causal_block_tree.argtypes = [_V, _N, _I, _I, _D]
     lib.causal_block_tree_w.argtypes = [_V, _N, _D, _I, _I, _D]
     lib.causal_block_match.argtypes = [_N, _N, _D, _I, _I]
+    lib.causal_block_rows_sum.argtypes = [_N, _I, _I, _F, _B, ctypes.c_int64, ctypes.POINTER(ctypes.c_int64)]
+    lib.causal_block_rows_dot.argtypes = [_N, _I, _I, _F, _D, _D]
     _U64 = ctypes.POINTER(ctypes.c_uint64)
     lib.causal_block_tree_factored_exact.argtypes = [_N, _N, _D, _D, _N, _N, _N, _I, _I, _D, _U64]
     lib.causal_block_tree_factored_exact.restype = _N
@@ -118,13 +120,10 @@ def _bind_library(lib: ctypes.CDLL) -> ctypes.CDLL:
         _D,
         _D,
     ]
-    if hasattr(lib, "apsidal_has_openmp"):
-        lib.apsidal_has_openmp.argtypes = []
-        lib.apsidal_has_openmp.restype = ctypes.c_int32
     if hasattr(lib, "insample_run"):
         lib.insample_run.restype = _V
         lib.insample_run.argtypes = [
-            _N, _N, _F, _D, _D, _C, _D, _N, _D, _N, _D, _N, _D,
+            _N, _N, _F, _D, _D, _D, _C, _D, _N, _D, _N, _D, _N, _D,
             _N, _N, _N, _C, _N, _N, ctypes.c_uint64, _C, _C, _C, _N, _N, _C, _N,
             _D, _D, _D, _D, _D,
         ]
@@ -168,10 +167,3 @@ def get_library() -> ctypes.CDLL:
 
 def native_available() -> bool:
     return _load_library() is not None
-
-
-def has_openmp() -> bool:
-    lib = _load_library()
-    if lib is None or not hasattr(lib, "apsidal_has_openmp"):
-        return False
-    return bool(lib.apsidal_has_openmp())
