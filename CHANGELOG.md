@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.22.1] - 2026-12-31
+
+Results for valid input are those of 0.22.0.
+
+### Added
+- **`min_purity` in `finemap()`:** leaves out credible sets in which some two variants have |r| below it, as `min_abs_corr` does in susieR. The default 0 keeps all sets, as before.
+- **`apsidal finemap-qtl --expr`** reads expression from a table or a list of numbers; before, only `.pbx` files worked.
+- **`pip install "apsidal[parquet]"`** for Parquet exports.
+- **Mac wheels work from macOS 13 on.** They needed macOS 15.
+
+### Fixed
+- **LD is checked in every function.** `finemap()`, `coloc()`, `finemap_multi_ancestry()` and `fit_cohorts()` used to accept matrices that were all zero, not symmetric, or had values beyond 1. Infinite z-scores in `Same` and `Others` are an error too; they were taken for missing.
+- **Extremely large z-scores are an error.** Values such as 1e150 gave NaN as PIP.
+- **`device="cuda"` is an error.** There is no GPU version, and the argument was ignored without a word. The extras `cuda` and `viz`, which did nothing, are gone.
+- **Command line:**
+  - `--out -` writes to the standard output, and names ending in `.gz` give compressed files. The name given is the name used: `region.json.gz` no longer becomes `region.json.gz.json`. Only a name without an ending, as in `finemap --out region`, still gets `.json`.
+  - JSON output holds `null` where it had `NaN` or `Infinity`, which other programs could not read.
+  - `--gentropy` without pyarrow stops with a message. It wrote a different kind of file without saying so.
+  - `link-genes` accepts `gene_id`, `gene_name` and `symbol`, and says what is wrong with a gene table.
+  - `finemap-qtl` creates the folder of its output.
+- **`read_vcf()` splits sites with several ALT alleles** into one variant per allele. It used to add the alleles up.
+- **`read_sumstats()` reads quoted fields** in CSV and TSV files.
+- **`harmonize_sumstats_ld()` warns** when it matches A/T or C/G variants without allele frequencies.
+- **Standard deviations in `to_dataframe()` and `to_finngen()`** were 0 for variants outside credible sets.
+- **`finemap_qtl(rank_int=True)`** now also transforms expression given as an array.
+
+### Removed
+- About 1,600 lines of code that no function used. The source package shrinks from 4 MB to under 0.5 MB, and wheels no longer hold C++ sources.
+
 ## [0.22.0] - 2026-12-31
 
 ### Changed

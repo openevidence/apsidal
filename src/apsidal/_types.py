@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 from typing import Any
+import warnings
 
 import numpy as np
 
@@ -70,13 +71,16 @@ class FineMapResult:
         return cs_id
 
     def _posterior_sd(self) -> np.ndarray:
-        p = len(self.pip)
+        """Standard deviation of every effect, on the z-score scale."""
+        pip = np.clip(self.pip, 0.0, 1.0)
+        mean2 = self.beta_mean * self.beta_mean
+        # An effect that is there with probability pip and has the mean beta_mean / pip then, known up to the sampling error of a z-score,
+        # whose variance is 1, or 1 / M for the mean over M cohorts
+        cohorts = max(len(self.diagnostics.get("beta_by_data", ())), 1)
+        e2 = np.where(pip > 0.0, pip / cohorts + mean2 / np.where(pip > 0.0, pip, 1.0), 0.0)
         if self.alpha.size > 0 and self.mu2.shape == self.alpha.shape:
-            # Marginal second moment E[b_j^2] across components
-            e2 = np.sum(self.alpha * self.mu2, axis=0)
-            var = np.maximum(e2 - self.beta_mean * self.beta_mean, 0.0)
-            return np.sqrt(var)
-        return np.zeros(p, dtype=np.float64)
+            e2 = np.maximum(e2, np.sum(self.alpha * self.mu2, axis=0))  # as the credible sets have it, which leave out rare signals
+        return np.sqrt(np.maximum(e2 - mean2, 0.0))
 
     def _per_allele(self, se: Any = None) -> np.ndarray:
         """Factor from the z-score scale to effects per allele: the standard errors, or 1 if there are none (NaN where one is missing)."""
@@ -182,7 +186,7 @@ class FineMapResult:
         locus_id: str | None = None,
         se: np.ndarray | None = None,
     ) -> str:
-        """Write Open Targets `gentropy` StudyLocus schema Parquet (falls back to JSONL if pyarrow is absent).
+        """Write Open Targets `gentropy` StudyLocus schema Parquet. Without pyarrow, the same records go to a .jsonl file, with a warning.
 
         beta is per allele if the standard errors are known (se, or those that finemap() was given), otherwise on the z-score scale.
         """
@@ -248,6 +252,7 @@ class FineMapResult:
             return str(out_p)
         except ImportError:
             fb_p = out_p.with_suffix(".jsonl")
+            warnings.warn(f"pyarrow is not installed: wrote {fb_p} instead of a Parquet file (pip install \"apsidal[parquet]\")", UserWarning, stacklevel=2)
             fb_p.write_text("\n".join(json.dumps(r) for r in records) + ("\n" if records else ""), encoding="utf-8")
             return str(fb_p)
 

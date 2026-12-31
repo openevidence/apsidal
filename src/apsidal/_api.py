@@ -1,4 +1,4 @@
-"""Public API for APSIDAL v0.16.0 backed by the unified causal-block Chow-Liu engine."""
+"""Public functions of APSIDAL."""
 from __future__ import annotations
 
 import os
@@ -322,6 +322,7 @@ def _engine_dict_to_result(
     variant_ids: Sequence[str] | None = None,
     cohorts: list[tuple[np.ndarray, Any, np.ndarray]] | None = None,
     se: np.ndarray | None = None,
+    min_purity: float = 0.0,
 ) -> FineMapResult:
     pip = np.asarray(raw["pip"], dtype=np.float64)
     sets = raw["sets"]
@@ -380,6 +381,9 @@ def _engine_dict_to_result(
 
     credible_sets = [entry(s, float(b / math.log(10.0))) for s, b in zip(sets, lbf)]
     withheld = [entry(s, None) for s in raw.get("withheld", [])]
+    keep = [i for i, cs in enumerate(credible_sets) if cs["purity"] >= min_purity]
+    if len(keep) < L:
+        credible_sets, alpha, mu, mu2, lbf, lbf_variable = [credible_sets[i] for i in keep], alpha[keep], mu[keep], mu2[keep], lbf[keep], lbf_variable[keep]
 
     flip = np.asarray(raw["flip"], dtype=np.float64)
     outlier = np.asarray(raw["outlier"], dtype=np.float64)
@@ -405,10 +409,11 @@ def _engine_dict_to_result(
         "odds": float(raw["odds"]),
         "K_posterior": np.asarray(raw["K"], dtype=np.float64).tolist(),
         "withheld_sets": len(withheld),
+        "low_purity_sets": L - len(keep),
         "coverage_target": float(coverage),
         "n_flagged_outlier": n_flagged_out,
         "n_flagged_flip": n_flagged_flip,
-        "n_active": int(L),
+        "n_active": len(keep),
         "per_variant_n": False,
         "phi_post": np.asarray(raw["phi_post"], dtype=np.float64),
     }
@@ -457,6 +462,7 @@ def finemap(
     mask: np.ndarray | None = None,
     variant_ids: Sequence[str] | None = None,
     coverage: float = 0.95,
+    min_purity: float = 0.0,
     annotations: np.ndarray | None = None,
     prior_weights: np.ndarray | None = None,
     background: float | None = None,
@@ -472,10 +478,15 @@ def finemap(
 
     Every credible set has a "support": the probability that it is a signal rather than part of a polygenic background. Sets with less
     than one half are not among credible_sets; they are in withheld_credible_sets.
+
+    min_purity: leave out credible sets in which some two variants have |r| below it, counted in diagnostics["low_purity_sets"]. With 0,
+    the default, all are kept and each has its "purity"; susieR's min_abs_corr corresponds to 0.5. PIPs do not depend on it.
     """
     _, be, nt = validate_runtime_args(device, backend, n_threads)
     if R is None:
         raise ValueError("Reference LD panel R is required")
+    if not 0.0 <= float(min_purity) <= 1.0:
+        raise ValueError(f"min_purity must be between 0 and 1, got {min_purity!r}")
     z_raw, seen, from_beta_se = _observed(z, beta, se, mask)
     p = len(z_raw)
     for name, values in (("variant_ids", variant_ids), ("prior_weights", prior_weights), ("annotations", annotations), ("n", n), ("af", af)):
@@ -502,7 +513,7 @@ def finemap(
         if from_beta_se:  # with af, their scale is checked
             inputs = {k: np.asarray(v, dtype=np.float64)[idx_act] for k, v in (("beta", beta), ("se", se), ("af", af)) if v is not None}
         sub_res = finemap(
-            **inputs, R=R_sub, n=n_sub, coverage=coverage, annotations=ann_sub,
+            **inputs, R=R_sub, n=n_sub, coverage=coverage, min_purity=min_purity, annotations=ann_sub,
             prior_weights=pw_sub, background=background, variant_ids=vids_sub,
             device=device, backend=be, n_threads=nt, seed=seed,
         )
@@ -567,10 +578,10 @@ def finemap(
         extra["n"] = float(n_val)
     if scale_info is not None:
         extra["beta_scale_check"] = scale_info
-    return _engine_dict_to_result(raw, p, pw, coverage=float(coverage), extra_diag=extra, z_vec=z_arr, R_obj=R, variant_ids=variant_ids, se=se_kept)
+    return _engine_dict_to_result(raw, p, pw, coverage=float(coverage), extra_diag=extra, z_vec=z_arr, R_obj=R, variant_ids=variant_ids, se=se_kept, min_purity=float(min_purity))
 
 
-_LOCUS_FIELDS = ("z", "R", "n", "beta", "se", "af", "mask", "variant_ids", "coverage", "annotations", "prior_weights", "background", "seed")
+_LOCUS_FIELDS = ("z", "R", "n", "beta", "se", "af", "mask", "variant_ids", "coverage", "min_purity", "annotations", "prior_weights", "background", "seed")
 
 
 def finemap_batch(
@@ -585,7 +596,7 @@ def finemap_batch(
     """finemap() for many loci, with annotation weights learned across them.
 
     A locus is (z, R), (z, R, n) or a dict of arguments of finemap(): z or beta and se, R, n, af, mask, variant_ids, annotations,
-    prior_weights, background, coverage, seed. Each result equals that of finemap() with these arguments.
+    prior_weights, background, coverage, min_purity, seed. Each result equals that of finemap() with these arguments.
     """
     _, be, nt = validate_runtime_args(device, backend, n_threads)
     n_loci = len(loci)

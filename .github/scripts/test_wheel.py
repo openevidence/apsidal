@@ -13,7 +13,10 @@ assert "site-packages" in here.parts, f"not the installed package: {here}"
 assert _native.native_available() is True, f"no native code in {here}: {sorted(p.name for p in here.iterdir())}"
 
 library = _native._find_library()
-assert library and b"libgomp" not in Path(library).read_bytes() and b"libomp" not in Path(library).read_bytes(), "the library needs an OpenMP runtime"
+code = Path(library).read_bytes() if library else b""
+assert code and b"libgomp" not in code and b"libomp" not in code, "the library needs an OpenMP runtime"
+assert b"/Users/" not in code and b"csrc/" not in code, "the library names the folders it was built in"
+assert not list(here.rglob("*.cpp")), "the wheel holds C++ sources"
 
 p, a, b = 120, 30, 85
 R = 0.8 ** np.abs(np.subtract.outer(np.arange(p), np.arange(p)))

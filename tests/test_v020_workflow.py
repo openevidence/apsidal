@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ctypes
 import gzip
+import importlib.util
 import json
 import math
 import os
@@ -138,7 +139,11 @@ def test_variant_metadata_and_finngen_gentropy_exporters(tmp_path):
 
     # to_gentropy_parquet(path) -> Open Targets StudyLocus schema (parquet if pyarrow installed, else graceful JSON/TSV fallback)
     gt_p = tmp_path / "study_locus.parquet"
-    out_gt = res.to_gentropy_parquet(gt_p, study_id="FINNGEN_R12_TEST")
+    if importlib.util.find_spec("pyarrow") is None:
+        with pytest.warns(UserWarning, match="pyarrow"):
+            out_gt = res.to_gentropy_parquet(gt_p, study_id="FINNGEN_R12_TEST")
+    else:
+        out_gt = res.to_gentropy_parquet(gt_p, study_id="FINNGEN_R12_TEST")
     assert Path(out_gt).exists() and Path(out_gt).stat().st_size > 0
 
     # ColocResult carries variant_ids too!
@@ -314,7 +319,8 @@ def test_minor_allele_frequency_is_not_an_effect_allele_frequency(tmp_path) -> N
     ss = apsidal.read_sumstats(f)
     assert ss["eaf"] is None
     panel = [{"chr": "1", "pos": 5, "rsid": "rs1", "ref": "A", "alt": "T", "eaf": 0.8}]
-    assert apsidal.harmonize_sumstats_ld(ss, panel)["signs"].tolist() == [1]
+    with pytest.warns(UserWarning, match="1 A/T or C/G variant matched"):
+        assert apsidal.harmonize_sumstats_ld(ss, panel)["signs"].tolist() == [1]
 
 
 def _cohort_files(d: Path, name: str, z: np.ndarray, R: np.ndarray, keep: np.ndarray, swap: np.ndarray, order: np.ndarray):
@@ -750,7 +756,11 @@ def test_hostile_files_and_empty_inputs(tmp_path):
     snp_lns = Path(fg["snp"]).read_text(encoding="utf-8").strip().splitlines()
     assert len(cred_lns) == 1 and "cs" in cred_lns[0]
     assert len(snp_lns) == 11
-    gq_p = Path(r_null.to_gentropy_parquet(tmp_path / "null_sl.parquet"))
+    if importlib.util.find_spec("pyarrow") is None:
+        with pytest.warns(UserWarning, match="pyarrow"):
+            gq_p = Path(r_null.to_gentropy_parquet(tmp_path / "null_sl.parquet"))
+    else:
+        gq_p = Path(r_null.to_gentropy_parquet(tmp_path / "null_sl.parquet"))
     assert gq_p.exists()
     try:
         import pyarrow.parquet as pq

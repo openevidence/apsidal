@@ -1,4 +1,4 @@
-# APSIDAL Method Overview (v0.22.0)
+# APSIDAL Method Overview (v0.22.1)
 
 APSIDAL implements a single unified causal-block Bayesian fine-mapping and colocalization engine (`src/apsidal/csrc/apsidal_core.cpp`, `src/apsidal/_engine.py`, `src/apsidal/_reference.py`, `src/apsidal/_api.py`, `src/apsidal/_spectral.py`, `src/apsidal/_link.py`).
 
@@ -34,7 +34,7 @@ Dense LD eigendecomposition uses Higham's float64 inner-product rounding bound $
 
 ## 5. Normal-Jeffreys In-Sample & Cis-eQTL Fine-Mapping (`apsidal_insample.cpp`, `_insample.py`)
 
-For individual-level genotype-phenotype data (`finemap_qtl(X, y, covariates=C)`) and exact in-sample or un-regularized same-population summary statistics (`finemap_insample(z, R, panel_n=...)`), APSIDAL v0.17.0 provides a dedicated collapsed Normal-Jeffreys Bayesian sampler (ahead-of-time C++20, 64-bit likelihoods over 32-bit genotypes and LD, with an exact pure-Python `backend="numpy"` twin):
+For individual-level genotype-phenotype data (`finemap_qtl(X, y, covariates=C)`) and exact in-sample or un-regularized same-population summary statistics (`finemap_insample(z, R, panel_n=...)`), APSIDAL v0.17.0 provides a dedicated collapsed Normal-Jeffreys Bayesian sampler (ahead-of-time C++20, 64-bit likelihoods over 32-bit genotypes and LD, with an pure-Python `backend="numpy"` twin):
 
 1. **Exact Normal-Jeffreys Marginal Likelihood:** Integrating out causal effects $b_S \sim \mathcal{N}(0, s\,\mathrm{diag}(v_S \odot \mathrm{info}_S))$ and unknown noise scale $p(s) \propto s^{-1}$ on the $N$-dimensional covariate-orthogonal or pivoted-Cholesky subspace yields:
    $$\log \frac{L(S, v)}{L(\emptyset)} = -\frac{1}{2}\log\lvert I_K + V_S R_{SS}\rvert - \frac{N}{2}\log\!\left(1 - \frac{z_S^\top (R_{SS} + V_S^{-1})^{-1} z_S}{N}\right).$$

@@ -3,7 +3,7 @@
 import numpy as np
 from itertools import combinations, product
 from math import comb, exp, factorial, log, pi, sqrt
-from scipy.special import betaln, log_ndtr, ndtr
+from scipy.special import betaln, log_ndtr
 
 SQA, SQN = 6.0, 2.0  # E f^2 / (E f)^2 of panel shrinkage and of the share of its own noise that a variant carries
 
@@ -26,43 +26,6 @@ def attenuated(z, m):
     a, b = (-b, -a) if a > 0 else (a, b)  # in the lower tail, where the logarithms are exact
     top, low = log_ndtr(b), log_ndtr(a)
     return 0.5 * log(2 * pi) + top + np.log1p(-np.exp(low - top)) - log(abs(m))
-
-
-def filled(z, own, R, gap, status, eps=1e-5, most=8, least=1e-3):
-    """a data set that did not measure some variants (gap) as one that did. Every gap is the weighted mean of measured variants that
-    predicts it best: of the 8 x most variants in strongest LD with it those that together say most (at most `most`, each at least
-    `least` of its variance), without outliers. Every weight has the sign of the variant's LD with the gap, for differences of near copies
-    hold little else than the errors of the LD: the variant that would get the other sign most clearly is left out, until there is none.
-    Scaled to variance 1. Returns z-scores (flipped alleles turned over), noise, LD, the share of the information on a gap that is left,
-    and the variant closest to each gap"""
-    p, W, share, closest = len(z), np.diag(np.where(gap, 0.0, 1.0)), np.where(gap, 0.0, 1.0), np.full(len(z), -1)
-    z = np.where(status == 1, -z, z)
-    for j in np.flatnonzero(gap):
-        o = sorted((i for i in range(p) if not gap[i] and R[i, j] != 0), key=lambda i: (-abs(R[i, j]), i))[: 8 * most]
-        use = []
-        while len(use) < most:  # what every candidate adds to those in use
-            A = np.linalg.inv(R[np.ix_(use, use)]) if use else np.zeros((0, 0))
-            left = {i: 1 - R[i, use] @ A @ R[use, i] for i in o if i not in use}
-            new = {i: R[i, j] - R[i, use] @ A @ R[use, j] for i in left}
-            adds = {i: new[i] ** 2 / h for i, h in left.items() if h > 1e-3 and new[i] * R[i, j] > 0}
-            if not adds or max(adds.values()) <= least:
-                break
-            use.append(max(adds, key=lambda i: adds[i]))
-        closest[j] = use[0] if use else -1
-        use = [i for i in use if status[i] != 2]
-        while use:
-            G, r = R[np.ix_(use, use)], R[use, j]
-            w = np.linalg.solve(G + np.diag(own[use] + eps), r)
-            if min(w * np.sign(r)) >= 0:
-                break
-            use.pop(int(np.argmin(w * np.sign(r))))
-        if not use:
-            continue
-        W[j, use] = w / sqrt(w @ G @ w)
-        share[j] = min((w @ r) ** 2 / (w @ G @ w), 1)
-    R2 = W @ R @ W.T
-    np.fill_diagonal(R2, 1)
-    return W @ z, (W * W) @ own, R2, share, closest
 
 
 def predictor(j, parent, visit, out):
@@ -369,27 +332,6 @@ def enumerate_all(z, R, v, Kmax=2):
                     A = S[np.ix_(clean, clean)]
                     l -= 0.5 * y @ np.linalg.solve(A, y) + 0.5 * np.linalg.slogdet(2 * pi * A)[1]
                 L[g, st] = float(l)
-    return L
-
-
-def enumerate_doubts(z, R, pu):
-    """log density of every state of a small region without signals and without LD error. An outlier is a z-score of any size (probability
-    1/p^2, Cauchy law) or belongs to a variant whose LD in the reference is wrong (share d of the variants, d ~ Beta(1, 1 + p (1/pu - 1)),
-    integrated out; law: uniform up to the largest other |z|, blurred by the noise)"""
-    p, L, a = len(z), {}, np.abs(z)
-    big = np.array([max(1.0, np.delete(a, j).max()) for j in range(p)])
-    alone = -2 * log(p) - np.log(pi * (1 + z * z))
-    lost = np.log((ndtr(a + big) - ndtr(a - big)) / (2 * big))
-    share = [betaln(1 + t, 1 + p / pu - t) - betaln(1, 1 + p / pu - p) for t in range(p + 1)]  # E d^t (1 - d)^(p - t)
-    for st in product(range(3), repeat=p):
-        x, clean = np.array(st), [j for j in range(p) if st[j] < 2]
-        y, out = np.where(x == 1, -z, z)[clean], np.flatnonzero(x == 2)
-        l = -(x == 1).sum() * log(p)
-        if clean:
-            A = R[np.ix_(clean, clean)]
-            l -= 0.5 * y @ np.linalg.solve(A, y) + 0.5 * np.linalg.slogdet(2 * pi * A)[1]
-        kinds = [share[sum(t)] + sum(lost[j] if w else alone[j] for j, w in zip(out, t)) for t in product((0, 1), repeat=len(out))]
-        L[(), st] = float(l + logsum(np.array(kinds)))
     return L
 
 

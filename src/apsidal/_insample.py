@@ -23,9 +23,9 @@ from scipy.linalg import solve_triangular
 from scipy.linalg.lapack import dpstrf, dtrtri
 
 from ._native import get_library
-from ._pbx import PbxReader, is_pbx_source, read_pbx_expression, validate_pbx_genotype_alignment
+from ._pbx import PbxReader, _blom_rank_int, is_pbx_source, read_pbx_expression, validate_pbx_genotype_alignment
 from ._types import FineMapResult
-from ._spectral import FactoredLD, _OneBlasThread, read_matrix, standard_errors, validate_runtime_args
+from ._spectral import FactoredLD, _OneBlasThread, check_correlations, check_z_range, read_matrix, standard_errors, validate_runtime_args
 
 _DEFAULT_SIZES: tuple[float, ...] = (4.0, 16.0, 64.0, 256.0)
 _DEFAULT_HEAT: tuple[float, ...] = (1.0, 0.7, 0.45)
@@ -106,10 +106,7 @@ def _validate_corr_matrix(R: Any, expected_p: int | None = None) -> tuple[np.nda
         return R_a, np.zeros(0, dtype=bool)
     if not np.all(np.isfinite(R_a)):
         raise ValueError("R must contain only finite values (found NaN or Inf)")
-    if float(np.max(np.abs(R_a - R_a.T))) > 1e-4:
-        raise ValueError("R must be symmetric")
-    if float(np.max(np.abs(R_a))) > 1.0 + 1e-4:
-        raise ValueError("R entries must lie in [-1, 1]")
+    check_correlations(R_a, beyond=1e-4)  # exact LD, which is used as it is
     diag = np.diag(R_a)
     is_one = np.abs(diag - 1.0) <= 1e-3
     is_zero = np.abs(diag) <= 1e-9
@@ -1491,6 +1488,7 @@ def _fit_insample(
         return _empty_result(0, "insample")
     if not np.all(np.isfinite(z_a)):
         raise ValueError("z must contain finite values")
+    check_z_range(z_a)
 
     # Strict panel_n validation (reject bool, NaN, Inf, -Inf, < 2, or invalid string)
     explicit_n: float | None = None
@@ -1773,6 +1771,8 @@ def finemap_qtl(
         return _empty_result(0, "insample_qtl")
     if not np.all(np.isfinite(y_a)):
         raise ValueError("y must contain finite values")
+    if rank_int and pbx_info_diag is None:  # a .pbx source is transformed as it is read
+        y_a = _blom_rank_int(y_a)
     if np.any(np.isinf(X_a)):
         raise ValueError("X must not contain Inf values")
     X_a = fill_missing_genotypes(X_a)

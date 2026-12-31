@@ -47,7 +47,7 @@ jobs:
       CIBW_ARCHS_LINUX: x86_64
       CIBW_ARCHS_MACOS: arm64
       CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
-      CIBW_ENVIRONMENT_MACOS: "MACOSX_DEPLOYMENT_TARGET=15.0"
+      CIBW_ENVIRONMENT_MACOS: "MACOSX_DEPLOYMENT_TARGET=13.0"
       # The build goes on in pure Python if the C++ code does not compile. The test refuses such a wheel.
       CIBW_TEST_REQUIRES: "pytest pyarrow"
       CIBW_TEST_COMMAND: "python {project}/.github/scripts/test_wheel.py && apsidal --version && pytest -q {project}/tests/test_v0201_formats.py"

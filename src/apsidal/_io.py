@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import csv
 import gzip
-import io
 import math
 import os
 import struct
+import warnings
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -213,7 +213,12 @@ def read_ld(path: str | os.PathLike[str]) -> np.ndarray:
 
 
 def read_vcf(path: str | os.PathLike[str]) -> dict[str, Any]:
-    """Read `.vcf` or `.vcf.gz` dosages (`DS` if present, else `GT`) into float64 X (n_samples, n_variants)."""
+    """Read `.vcf` or `.vcf.gz` dosages (`DS` if present, else `GT`) into float64 X (n_samples, n_variants).
+
+    A site with several ALT alleles becomes one variant per allele, as `bcftools norm -m-` splits it: its dosage counts that allele, and
+    the other ALT alleles count as none. Such a variant is named after its site, REF and ALT (`rs1:A:G`). A `DS` that does not have one
+    number per ALT allele is not used.
+    """
     samples: list[str] = []
     variants: list[dict[str, Any]] = []
     cols: list[np.ndarray] = []
@@ -238,7 +243,8 @@ def read_vcf(path: str | os.PathLike[str]) -> dict[str, Any]:
             ds_idx = fmt_keys.index("DS") if "DS" in fmt_keys else -1
             gt_idx = fmt_keys.index("GT") if "GT" in fmt_keys else -1
             n_s = len(parts) - 9
-            vals = np.full(n_s, np.nan, dtype=np.float64)
+            alts = alt.split(",")
+            vals = np.full((n_s, len(alts)), np.nan, dtype=np.float64)
             copies = np.full(n_s, 2.0)
             for i, cell in enumerate(parts[9:]):
                 sub = cell.split(":")
@@ -246,30 +252,28 @@ def read_vcf(path: str | os.PathLike[str]) -> dict[str, Any]:
                     copies[i] = 1.0 + sub[gt_idx].count("|") + sub[gt_idx].count("/")
                 if ds_idx >= 0 and ds_idx < len(sub) and sub[ds_idx] not in (".", ""):
                     try:
-                        vals[i] = float(sub[ds_idx])
-                        continue
+                        ds = [float(x) for x in sub[ds_idx].split(",")]
+                        if len(ds) == len(alts):
+                            vals[i] = ds
+                            continue
                     except ValueError:
                         pass
                 if gt_idx >= 0 and gt_idx < len(sub):
                     gt = sub[gt_idx]
-                    if "." in gt or gt == "":
-                        vals[i] = np.nan
-                    else:
-                        sep = "|" if "|" in gt else "/"
-                        alleles = gt.split(sep)
-                        try:
-                            vals[i] = float(sum(1 if int(a) > 0 else 0 for a in alleles))
-                        except ValueError:
-                            vals[i] = np.nan
-            variants.append({
-                "chr": _norm_chr(chrom),
-                "pos": int(pos_s),
-                "rsid": vid if vid != "." else f"{_norm_chr(chrom)}:{pos_s}:{ref.upper()}:{alt.upper()}",
-                "ref": ref.upper(),
-                "alt": alt.upper(),
-            })
-            cols.append(vals)
-            ploidy.append(copies)
+                    alleles = gt.replace("|", "/").split("/")
+                    if all(a.isdigit() for a in alleles):
+                        vals[i] = [float(alleles.count(str(k))) for k in range(1, len(alts) + 1)]
+            site = f"{_norm_chr(chrom)}:{pos_s}" if vid == "." else vid
+            for k, one in enumerate(alts):
+                variants.append({
+                    "chr": _norm_chr(chrom),
+                    "pos": int(pos_s),
+                    "rsid": vid if vid != "." and len(alts) == 1 else f"{site}:{ref.upper()}:{one.upper()}",
+                    "ref": ref.upper(),
+                    "alt": one.upper(),
+                })
+                cols.append(vals[:, k])
+                ploidy.append(copies)
 
     X = np.column_stack(cols) if cols else np.zeros((len(samples), 0), dtype=np.float64)
     if cols:
@@ -335,7 +339,12 @@ def read_sumstats(path: str | os.PathLike[str]) -> dict[str, Any]:
         raise ValueError(f"Empty summary statistics file: {path}")
     hdr_ln = lines[0]
     delim = "\t" if "\t" in hdr_ln else ("," if "," in hdr_ln else None)
-    split = lambda ln: [t.strip() for t in ln.split(delim)]
+
+    def split(ln: str) -> list[str]:
+        if '"' in ln:  # quoted fields, as R writes them; a quoted field may hold the separator
+            return [t.strip() for t in next(csv.reader([ln if delim else " ".join(ln.split())], delimiter=delim or " ", skipinitialspace=True))]
+        return [t.strip() for t in ln.split(delim)]
+
     col, at = _sumstats_columns(split(hdr_ln))
     rows = [split(ln) for ln in lines[1:]]
 
@@ -451,7 +460,11 @@ def harmonize_sumstats_ld(
     *,
     palindromic_eaf_tol: float = 0.08,
 ) -> dict[str, Any]:
-    """Harmonize GWAS summary statistics to an LD reference panel (REF/ALT swap, strand flip, palindromic EAF, dedup)."""
+    """Harmonize GWAS summary statistics to an LD reference panel (REF/ALT swap, strand flip, palindromic EAF, dedup).
+
+    The strand of A/T and C/G variants shows only in the allele frequencies. Where the study or the panel has none, both are taken to
+    report the same strand, with a warning.
+    """
     ss_vars = sumstats["variants"]
     z_ss = np.asarray(sumstats["z"], dtype=np.float64)
     b_ss = np.asarray(sumstats["beta"], dtype=np.float64) if sumstats.get("beta") is not None else np.full(len(ss_vars), np.nan)
@@ -473,6 +486,7 @@ def harmonize_sumstats_ld(
         if rs:
             by_rs.setdefault(rs, []).append(i)
 
+    unsure = 0  # A/T and C/G variants matched without frequencies
     kept_ld: list[int] = []
     kept_ss: list[int] = []
     signs: list[int] = []
@@ -511,10 +525,18 @@ def harmonize_sumstats_ld(
             kept_ld.append(j)
             kept_ss.append(idx_s)
             signs.append(sgn)
+            known = [x is not None and math.isfinite(float(x)) for x in (eaf_ss[idx_s] if eaf_ss is not None else ss_vars[idx_s].get("eaf"), eaf_l)]
+            unsure += _is_palindromic(r_ld, a_ld) and not all(known)
 
     if len(ss_vars) and len(ld_variants) and not kept_ld:
         raise ValueError(
             "no variant of the summary statistics matches the LD panel; check that both use the same genome build, chromosome or variant names, and alleles"
+        )
+    if unsure:
+        warnings.warn(
+            f"{unsure} A/T or C/G variant{'s' if unsure > 1 else ''} matched without allele frequencies of both the study and the LD panel: "
+            "their effects have the wrong sign if the two report different strands",
+            UserWarning, stacklevel=2,
         )
     ks = np.array(kept_ss, dtype=np.int64)
     kl = np.array(kept_ld, dtype=np.int64)

@@ -42,6 +42,8 @@ class OptionalCppBuildExt(build_ext):
                 cflags.append("-fopenmp-simd")
             if sys.platform.startswith("linux") and _compiler_supports_flag(self.compiler, "-Wl,-s", link=True):
                 lflags.append("-Wl,-s")  # leave out the symbol table that only debuggers need
+            if sys.platform == "darwin":  # the same on the Mac, with the names of the folders it was built in
+                lflags.extend(flag for flag in ("-Wl,-S", "-Wl,-x") if _compiler_supports_flag(self.compiler, flag, link=True))
             ext.extra_compile_args = cflags
             ext.extra_link_args = lflags
         try:

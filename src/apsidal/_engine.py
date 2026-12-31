@@ -14,7 +14,7 @@ from scipy.optimize import linear_sum_assignment
 from scipy.special import log_ndtr
 from scipy.sparse.linalg import LinearOperator
 
-from ._spectral import read_matrix
+from ._spectral import check_correlations, check_sparse_correlations, check_z_range, read_matrix
 from ._native import _B, _D, _F, _I, _L, _V, _Grids, _Input, _Model, get_library, native_available
 
 # Default nuisance integration grids (shared identically by C++20 and pure-Python CausalBlockSampler).
@@ -144,6 +144,7 @@ class Reference:
                 raise ValueError(f"Sparse R shape {C.shape} does not match p={p}")
             if not np.all(np.isfinite(C.data)):
                 raise ValueError("Sparse R contains non-finite values")
+            check_sparse_correlations(C)
             C = (0.5 * (C + C.T)).tocsr()
             C.sort_indices()
             diag = C.diagonal()
@@ -160,6 +161,7 @@ class Reference:
                 raise ValueError(f"R shape {M.shape} does not match p={p}")
             if not np.all(np.isfinite(M)):
                 raise ValueError("R contains non-finite values")
+            check_correlations(M)
             M = 0.5 * (M + M.T)
             diag = np.diag(M)
             nz = np.abs(diag) > 1e-6
@@ -2407,6 +2409,8 @@ def finemap_engine(
     gone = [~np.isfinite(x) for x in Z]
     if not several and gone[0].any():
         raise ValueError("z must contain only finite values")
+    for x in Z:
+        check_z_range(x)
     if any(g.all() for g in gone):
         raise ValueError("every cohort must have at least one finite z-score")
 
@@ -2834,6 +2838,8 @@ def colocalize_engine(
         raise ValueError("z1 and z2 must have the same non-zero length")
     if not (np.all(np.isfinite(z1_a)) and np.all(np.isfinite(z2_a))):
         raise ValueError("z1 and z2 must contain only finite values")
+    check_z_range(z1_a, "z1")
+    check_z_range(z2_a, "z2")
 
     ref1 = Reference(R, p)
     ref2 = ref1 if (R2 is None or R2 is R) else Reference(R2, p)

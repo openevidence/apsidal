@@ -29,7 +29,7 @@ from ._pbx import PbxError, PbxReader, pbx_summary, read_pbx_expression
 from ._spectral import FactoredLD, SpectralLD, check_beta_scale, clear_ld_cache, prepare_spectral_ld
 from ._types import ColocResult, FineMapResult
 
-__version__ = "0.22.0"
+__version__ = "0.22.1"
 
 __all__ = [
     "__version__",

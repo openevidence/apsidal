@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "apsidal"
-version = "0.22.0"
+version = "0.22.1"
 description = "Zero-tuning-knob, LD-mismatch-robust statistical fine-mapping, empirical-Bayes multi-trait colocalization, and variant-to-gene linking."
 readme = "README.md"
 license = "Apache-2.0"
@@ -45,23 +45,25 @@ dependencies = [
 apsidal = "apsidal._cli:main"
 
 [project.optional-dependencies]
-cuda = ["torch>=2.1"]
 dev = ["pytest>=7.4", "build>=1.2", "twine>=5.0", "scikit-learn>=1.3"]
-viz = ["matplotlib>=3.8"]
+parquet = ["pyarrow>=14.0"]
 
 [project.urls]
 Homepage = "https://github.com/openevidence/apsidal"
 Repository = "https://github.com/openevidence/apsidal"
 Issues = "https://github.com/openevidence/apsidal/issues"
+Changelog = "https://github.com/openevidence/apsidal/blob/main/CHANGELOG.md"
+Documentation = "https://github.com/openevidence/apsidal/blob/main/METHOD.md"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
+include-package-data = false  # the C++ sources are in the source package only
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-apsidal = ["py.typed", "csrc/*.cpp", "csrc/*.hpp", "*.so", "*.dylib", "*.pyd"]
+apsidal = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -11,6 +11,7 @@ from scipy.optimize import minimize, nnls
 
 from . import _insample as _ins
 from ._insample import _CohortDirections as _Directions
+from ._spectral import check_correlations, check_z_range
 
 SHARED = (0.0, 0.01, 0.03, 0.1, 0.3)
 MULT = 2.0 ** np.arange(-6, 14, 2)
@@ -31,11 +32,24 @@ def gram(X: np.ndarray) -> np.ndarray:
 
 
 
+def _checked(z, d, there) -> None:
+    """Say what is wrong with the z-scores of a cohort, rather than taking them for missing."""
+    z, d = np.asarray(z, np.float64), np.asarray(d, np.float64)
+    if np.any(np.isinf(z)):
+        raise ValueError("z must be finite (NaN marks a missing variant)")
+    check_z_range(z)
+    if len(z) and not np.any(d > 0.0):
+        raise ValueError("d (1 / SE) is 0 for every variant: no variant of this cohort carries information")
+    if len(z) and not np.any(np.asarray(there, bool) & (d > 0.0)):
+        raise ValueError("no variant of this cohort has both a positive d (1 / SE) and LD")
+
+
 def given(z, d, there=True):
     """Validate d = 1/SE >= 0 and mask zero-information or monomorphic variants to NaN z / 0 d."""
     d_a = np.asarray(d, np.float64)
     if not (np.isfinite(d_a).all() and (d_a >= 0.0).all()):
         raise ValueError("d (1 / SE) must be finite and non-negative (0 for a variant that does not vary)")
+    _checked(z, d_a, there)
     mask = np.asarray(there, bool) & (d_a > 0.0)
     return np.where(mask, np.asarray(z, np.float64), np.nan), np.where(mask, d_a, 0.0)
 
@@ -336,6 +350,8 @@ class CohortMatrix:
 
     def __init__(self, R, f, g=None, n=None, lender=None, tau: float = 1e-4):
         R = np.array(R, np.float64, copy=True)
+        if len(R) and np.any(np.isfinite(np.diag(R))):
+            check_correlations(R)
         f = np.full(len(R), np.nan, np.float64) if f is None else np.array(f, np.float64, copy=True)
         self.known = np.isfinite(np.diag(R))
         R[~self.known] = 0.0
@@ -628,6 +644,10 @@ class Same:
     def __init__(self, ix, z, d, R, share=None):
         self.ix = np.asarray(ix, int)
         self.R = np.array(R, np.float64, copy=True)
+        if self.R.ndim != 2 or self.R.shape[0] != self.R.shape[1]:
+            raise ValueError(f"R must be a square matrix, got shape {self.R.shape}")
+        if len(self.R):
+            check_correlations(self.R)
         there = np.isfinite(np.diag(self.R)) & (np.diag(self.R) > 0.0)
         if not there.all():
             self.R = np.where(there[:, None] & there[None, :], self.R, 0.0)
@@ -857,6 +877,7 @@ class Others:
     def __init__(self, ix, z, d, J, share=None, floor: float = 1.0):
         z = np.asarray(z, np.float64)
         d = np.asarray(d, np.float64)
+        _checked(z, np.nan_to_num(d), True)
         if share is None or (isinstance(share, str) and share == "auto"):
             j_f = getattr(J, "f", None)
             has_af = (j_f is not None and np.isfinite(np.asarray(j_f, np.float64)).any()) or (

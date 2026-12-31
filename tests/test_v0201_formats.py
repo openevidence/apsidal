@@ -1,6 +1,7 @@
 """Summary statistics as ten programs write them: from the file to fine-mapped variants with effects in the right direction and per allele."""
 from __future__ import annotations
 
+import importlib.util
 import json
 from pathlib import Path
 
@@ -123,7 +124,8 @@ def test_every_format_from_the_command_line_to_the_exports(study, kind):
         pytest.skip("the sampler is slow without native code; the test above compares its input for every format")
     d = study["d"]
     out = d / f"fm_{kind}.json"
-    assert main(["finemap", "--sumstats", str(_file(study, kind)), "--ld", str(d / "panel.bed"), "--out", str(out), "--finngen", "--gentropy"]) == 0
+    extra = ["--gentropy"] if importlib.util.find_spec("pyarrow") is not None else []
+    assert main(["finemap", "--sumstats", str(_file(study, kind)), "--ld", str(d / "panel.bed"), "--out", str(out), "--finngen", *extra]) == 0
     fm = json.loads(out.read_text())
     sets = [set(c["indices"]) for c in fm["credible_sets"]]
     assert len(sets) == 3 and all(any(j in s for s in sets) for j in CAUSAL)
@@ -342,7 +344,8 @@ def test_the_strand_of_palindromic_variants_is_read_from_the_frequencies(tmp_pat
     h = apsidal.harmonize_sumstats_ld(full, variants)
     assert h["variant_ids"] == ["rs0", "rs1", "rs3"] and h["signs"].tolist() == [1, 1, 1]
     bare = _read(tmp_path, text.replace("\tEAF", "") + "".join(f"1\t{100 + j}\trs{j}\t{a}\t{b}\t0.5\t0.1\n" for j, (a, b, _) in enumerate(rows)))
-    h = apsidal.harmonize_sumstats_ld(bare, variants)
+    with pytest.warns(UserWarning, match="3 A/T or C/G variants matched without allele frequencies"):
+        h = apsidal.harmonize_sumstats_ld(bare, variants)
     assert h["variant_ids"] == ["rs0", "rs1", "rs2", "rs3"] and h["signs"].tolist() == [-1, 1, 1, 1]  # no frequencies in the study: as written
 
 
