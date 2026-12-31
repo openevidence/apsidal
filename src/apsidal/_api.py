@@ -84,6 +84,23 @@ def _observed(z: Any, beta: Any, se: Any, mask: Any = None, where: str = "") -> 
     return np.where(seen, a["beta"] / np.where(seen, a["se"], 1.0), np.nan), seen, True
 
 
+def _standard_errors(se_list: Sequence[Any], seen: np.ndarray) -> np.ndarray:
+    """Factor from the mean effect over cohorts on the z-score scale to the effect per allele that they share: the harmonic mean of their
+    standard errors. NaN for a variant that a cohort lacks (not in seen) or has no standard error for: the mean effect is then not a
+    multiple of the shared one."""
+    if len(se_list) != len(seen):
+        raise ValueError(f"se_list has {len(se_list)} cohorts, z_list {len(seen)}")
+    total = np.zeros(seen.shape[1])
+    for s, ok in zip(se_list, seen):
+        v = np.asarray(s, dtype=np.float64)
+        if v.shape != ok.shape:
+            raise ValueError(f"se must be 1D of length {len(ok)}, got shape {v.shape}")
+        if np.any(v[ok] <= 0.0) or np.any(np.isinf(v[ok])):
+            raise ValueError("se must be finite and strictly positive")
+        total += 1.0 / np.where(ok, v, np.nan)
+    return len(seen) / total
+
+
 def _standardize_annotation_design(loci_A: list[np.ndarray]) -> tuple[list[np.ndarray], np.ndarray]:
     """Outlier-invariant annotation design: exact binary columns preserved; continuous columns Blom rank-normalized."""
     from scipy.special import ndtri
@@ -320,6 +337,7 @@ def _engine_dict_to_result(
     R_obj: Any = None,
     variant_ids: Sequence[str] | None = None,
     cohorts: list[tuple[np.ndarray, Any, np.ndarray]] | None = None,
+    se: np.ndarray | None = None,
 ) -> FineMapResult:
     pip = np.asarray(raw["pip"], dtype=np.float64)
     sets = raw["sets"]
@@ -433,6 +451,7 @@ def _engine_dict_to_result(
         prior_weights=pi_vec,
         diagnostics=diag,
         variant_ids=vids_list,
+        se=se,
     )
     res_obj._engine_raw = raw
     return res_obj
@@ -457,12 +476,17 @@ def finemap(
     n_threads: int | None = None,
     seed: int = 1,
 ) -> FineMapResult:
-    """Single-cohort Bayesian fine-mapping via the unified causal-block Chow-Liu engine."""
+    """Single-cohort Bayesian fine-mapping via the unified causal-block Chow-Liu engine.
+
+    Give z, or beta and se. se may also come with z: the result keeps it, for exports with effects per allele. The effects in the
+    result itself are on the z-score scale.
+    """
     _, be, nt = validate_runtime_args(device, backend, n_threads)
     if R is None:
         raise ValueError("Reference LD panel R is required")
     z_raw, seen, from_beta_se = _observed(z, beta, se, mask)
     p = len(z_raw)
+    se_kept = None if se is None else _standard_errors([se], seen[None, :])
     if not np.all(seen):
         idx_act = np.flatnonzero(seen)
         vids_full = [str(v) for v in variant_ids] if variant_ids is not None else None
@@ -513,7 +537,7 @@ def finemap(
             s_mismatch=sub_res.s_mismatch, tau2_inf=sub_res.tau2_inf, outlier_prob=out_f,
             flip_prob=flp_f, elbo=sub_res.elbo, converged=sub_res.converged, n_iter=sub_res.n_iter,
             diagnostics={**sub_res.diagnostics, "n_masked": int(p - len(idx_act))},
-            variant_ids=vids_full,
+            variant_ids=vids_full, se=se_kept,
         )
     z_arr = z_raw
     n_val = validate_optional_n(n, "n", p=p, allow_vector=True) if n is not None else None
@@ -552,7 +576,7 @@ def finemap(
         extra["n"] = float(n_val)
     if scale_info is not None:
         extra["beta_scale_check"] = scale_info
-    return _engine_dict_to_result(raw, p, pw, coverage=float(coverage), extra_diag=extra, z_vec=z_arr, R_obj=R, variant_ids=variant_ids)
+    return _engine_dict_to_result(raw, p, pw, coverage=float(coverage), extra_diag=extra, z_vec=z_arr, R_obj=R, variant_ids=variant_ids, se=se_kept)
 
 
 _LOCUS_FIELDS = ("z", "R", "n", "beta", "se", "af", "mask", "variant_ids", "coverage", "annotations", "prior_weights", "background", "seed")
@@ -654,7 +678,12 @@ def finemap_multi_ancestry(
     n_threads: int | None = None,
     seed: int = 1,
 ) -> FineMapResult:
-    """Multi-ancestry joint Bayesian fine-mapping via the unified causal-block engine (any number of cohorts, tissues or cell types)."""
+    """Multi-ancestry joint Bayesian fine-mapping via the unified causal-block engine (any number of cohorts, tissues or cell types).
+
+    Give z_list, or beta_list and se_list. se_list may also come with z_list: the result then has the standard error that turns the mean
+    effect on the z-score scale into the effect per allele that the cohorts share. It is NaN for variants that a cohort lacks or has no
+    standard error for, and exports leave their effects out.
+    """
     _, be, nt = validate_runtime_args(device, backend, n_threads)
     if z_list is None and beta_list is not None and se_list is not None:
         if len(beta_list) != len(se_list):
@@ -673,6 +702,8 @@ def finemap_multi_ancestry(
     M = len(z_list)
     if masks is not None and len(masks) != M:
         raise ValueError("masks length mismatch: masks length must match z_list length")
+    if se_list is not None and len(se_list) != M:
+        raise ValueError(f"se_list has {len(se_list)} cohorts, z_list {M}")
     if n_list is not None:
         if len(n_list) != M:
             raise ValueError("n_list length must match z_list length")
@@ -888,6 +919,7 @@ def finemap_multi_ancestry(
         cohorts=[
             (Z_proc[i], R_clean_list[i], raw["beta_by_data"][i] if "beta_by_data" in raw else raw["beta_mean"]) for i in active_c
         ],  # no R_obj: purity stays the best of all panels, whatever the order of the cohorts
+        se=None if se_list is None else _standard_errors([se_list[i] for i in active_c], np.array([np.isfinite(Z_proc[i]) for i in active_c])),
     )
 
 

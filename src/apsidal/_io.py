@@ -18,8 +18,8 @@ _COMPLEMENT = {"A": "T", "T": "A", "C": "G", "G": "C"}
 def _open_text(path: str | os.PathLike[str]):
     p = Path(path)
     if p.suffix.lower() in (".gz", ".bgz"):
-        return gzip.open(p, "rt", encoding="utf-8", errors="replace")
-    return open(p, "r", encoding="utf-8", errors="replace")
+        return gzip.open(p, "rt", encoding="utf-8-sig", errors="replace")
+    return open(p, "r", encoding="utf-8-sig", errors="replace")
 
 
 def _norm_chr(c: Any) -> str:
@@ -267,73 +267,104 @@ def read_vcf(path: str | os.PathLike[str]) -> dict[str, Any]:
 
 _SS_ALIASES = {
     "chr": ("chr", "#chr", "chrom", "#chrom", "chromosome"),
-    "pos": ("pos", "bp", "position", "base_pair_location", "pos_b38", "pos_b37"),
-    "rsid": ("rsid", "snp", "id", "variant", "variant_id", "markername", "rsids"),
-    "ref": ("ref", "a2", "nea", "other_allele", "allele2", "non_effect_allele", "ref_allele"),
+    "pos": ("pos", "bp", "position", "base_pair_location", "pos_b38", "pos_b37", "genpos"),  # genpos last: in BOLT-LMM it is the genetic position
+    "rsid": ("rsid", "snp", "id", "variant", "variant_id", "markername", "markerid", "snpid", "rs_id", "rsids"),
+    "ref": ("ref", "a2", "nea", "oa", "other_allele", "allele0", "allele2", "non_effect_allele", "ref_allele"),
     "alt": ("alt", "a1", "ea", "effect_allele", "allele1", "alt_allele"),
     "beta": ("beta", "b", "effect", "slope", "log_odds"),
-    "se": ("se", "stderr", "sebeta", "standard_error", "beta_se"),
-    "z": ("z", "zscore", "z_score", "tstat", "stat"),
-    "p": ("p", "pval", "p_value", "pvalue", "p_val"),
+    "or": ("or", "odds_ratio", "oddsratio"),
+    "se": ("se", "stderr", "sebeta", "standard_error", "beta_se", "log(or)_se"),
+    "z": ("z", "zscore", "z_score", "z_stat", "t_stat", "z_or_t_stat", "stat"),  # not "tstat": in SAIGE it is the score, not divided by its error
     "n": ("n", "neff", "n_eff", "sample_size", "obs_ct"),
-    "eaf": ("eaf", "af", "af_alt", "a1freq", "freq", "effect_allele_frequency"),  # not "maf": the minor allele need not be the effect allele
+    # not "maf": the minor allele need not be the effect allele
+    "eaf": ("eaf", "af", "af_alt", "a1freq", "a1_freq", "af_allele2", "freq1", "af1", "freq", "effect_allele_frequency"),
 }
+_MISSING = ("", "NA", "NAN", ".")
+
+
+def _sumstats_columns(headers: Sequence[str]) -> tuple[dict[str, int], dict[str, int]]:
+    """Place of every known column, and of every column by its name in lower case. Effect allele: "alt", other allele: "ref"."""
+    at = {h.strip().lower(): i for i, h in enumerate(headers)}
+    col = {name: next(at[a] for a in aliases if a in at) for name, aliases in _SS_ALIASES.items() if any(a in at for a in aliases)}
+    if "a1" in at and "ref" in at and "alt" in at:  # PLINK 2: the effect is that of A1, which may be REF as well as ALT
+        col["alt"] = at["a1"]
+    # SAIGE names the effect allele Allele2; METAL and others, with the same two names, Allele1
+    if {"allele1", "allele2"} <= set(at) and {"af_allele2", "ac_allele2", "markerid", "tstat"} & set(at):
+        col["alt"], col["ref"] = at["allele2"], at["allele1"]
+    return col, at
+
+
+def _other_allele(a1: str, ref: str, alt: str, where: str) -> str:
+    """The allele that A1 of PLINK 2 is compared with. Several ALT alleles stay together, so that no panel variant matches them."""
+    alts = alt.split(",")
+    if a1 == ref:
+        return alt
+    if a1 in alts:
+        return ref
+    raise ValueError(f"{where}: A1 ({a1}) is neither REF ({ref}) nor ALT ({alt})")
 
 
 def read_sumstats(path: str | os.PathLike[str]) -> dict[str, Any]:
-    """Read GWAS summary statistics TSV/CSV/whitespace (plain or `.gz`) with canonical column normalization."""
+    """Read GWAS summary statistics (TSV, CSV or whitespace, plain or `.gz`): PLINK, REGENIE, BOLT-LMM, SAIGE, METAL, FinnGen, GWAS
+    Catalog, GCTA and files with similar column names.
+
+    In every variant, "alt" is the effect allele and "ref" the other one, whatever the file calls them. z is beta / se where both are
+    given. Odds ratios are turned into beta = log(OR); their standard error has to be that of log(OR). Of the tests that PLINK 2 and
+    REGENIE report for a variant, only the additive one is read.
+    """
     with _open_text(path) as fh:
         lines = [ln.rstrip("\r\n") for ln in fh if ln.strip() and not ln.startswith("##")]
     if not lines:
         raise ValueError(f"Empty summary statistics file: {path}")
     hdr_ln = lines[0]
     delim = "\t" if "\t" in hdr_ln else ("," if "," in hdr_ln else None)
-    headers = hdr_ln.split(delim) if delim is not None else hdr_ln.split()
-    h_low = {h.strip().lower(): i for i, h in enumerate(headers)}
+    split = lambda ln: [t.strip() for t in ln.split(delim)]
+    col, at = _sumstats_columns(split(hdr_ln))
+    rows = [split(ln) for ln in lines[1:]]
 
-    col_idx: dict[str, int] = {}
-    for canon, aliases in _SS_ALIASES.items():
-        for al in aliases:
-            if al in h_low:
-                col_idx[canon] = h_low[al]
-                break
+    def text(row: list[str], c: int | None) -> str:
+        t = row[c] if c is not None and c < len(row) else ""
+        return "" if t.upper() in _MISSING else t
 
-    def _fparse(tok: str) -> float:
-        t = tok.strip()
-        if t in ("", "NA", "NaN", "nan", "."):
-            return math.nan
-        return float(t)
+    if "test" in at:
+        kinds = {text(r, at["test"]).upper() for r in rows}
+        if len(kinds) > 1:
+            if "ADD" not in kinds:
+                raise ValueError(f"{path} reports several tests per variant ({', '.join(sorted(kinds))}) but no additive one (TEST = ADD)")
+            rows = [r for r in rows if text(r, at["test"]).upper() == "ADD"]
 
-    n_rows = len(lines) - 1
+    def numbers(c: int | None) -> np.ndarray:
+        return np.array([float(t) if (t := text(r, c)) else math.nan for r in rows], dtype=np.float64)
+
+    beta, se, z, n_arr, eaf = (numbers(col.get(k)) for k in ("beta", "se", "z", "n", "eaf"))
+    if "or" in col:
+        odds = np.where(np.isnan(beta), numbers(col["or"]), np.nan)
+        if np.any(odds <= 0.0) or np.any(np.isinf(odds)):
+            raise ValueError(f"{path}: odds ratios must be finite and positive")
+        beta = np.where(np.isnan(beta), np.log(odds), beta)
+    if "n" not in col and "n_case" in at and "n_ctrl" in at:
+        n_arr = numbers(at["n_case"]) + numbers(at["n_ctrl"])
+    effect = "beta" if "beta" in col else "odds ratio" if "or" in col else None
+    if "z" not in col and (effect is None or "se" not in col):
+        what = f"{'a' if effect == 'beta' else 'an'} {effect} but no standard error (such as SE or LOG(OR)_SE)" if effect else "neither z-scores nor effects"
+        raise ValueError(f"{path} has {what}; found the columns {', '.join(split(hdr_ln))}")
+    se = np.where(np.isfinite(se) & (se > 0.0), se, np.nan)
+    both = np.isfinite(beta) & np.isfinite(se)
+    z = np.where(both, beta / np.where(both, se, 1.0), z)
+
+    plink2 = "a1" in at and "ref" in at and "alt" in at
     variants: list[dict[str, Any]] = []
-    beta = np.full(n_rows, np.nan, dtype=np.float64)
-    se = np.full(n_rows, np.nan, dtype=np.float64)
-    z = np.full(n_rows, np.nan, dtype=np.float64)
-    n_arr = np.full(n_rows, np.nan, dtype=np.float64)
-    eaf = np.full(n_rows, np.nan, dtype=np.float64)
-
-    for r_i, ln in enumerate(lines[1:]):
-        toks = ln.split(delim) if delim is not None else ln.split()
-        ch = _norm_chr(toks[col_idx["chr"]]) if "chr" in col_idx and col_idx["chr"] < len(toks) else ""
-        pos = int(float(toks[col_idx["pos"]])) if "pos" in col_idx and col_idx["pos"] < len(toks) else r_i
-        ref = toks[col_idx["ref"]].strip().upper() if "ref" in col_idx and col_idx["ref"] < len(toks) else ""
-        alt = toks[col_idx["alt"]].strip().upper() if "alt" in col_idx and col_idx["alt"] < len(toks) else ""
-        rs = toks[col_idx["rsid"]].strip() if "rsid" in col_idx and col_idx["rsid"] < len(toks) else f"{ch}:{pos}:{ref}:{alt}"
-        if "beta" in col_idx and col_idx["beta"] < len(toks):
-            beta[r_i] = _fparse(toks[col_idx["beta"]])
-        if "se" in col_idx and col_idx["se"] < len(toks):
-            se[r_i] = _fparse(toks[col_idx["se"]])
-        if "z" in col_idx and col_idx["z"] < len(toks):
-            z[r_i] = _fparse(toks[col_idx["z"]])
-        if "n" in col_idx and col_idx["n"] < len(toks):
-            n_arr[r_i] = _fparse(toks[col_idx["n"]])
-        if "eaf" in col_idx and col_idx["eaf"] < len(toks):
-            eaf[r_i] = _fparse(toks[col_idx["eaf"]])
-        variants.append({"chr": ch, "pos": pos, "rsid": rs, "ref": ref, "alt": alt, "eaf": float(eaf[r_i])})
-
-    # Derive z from beta/se wherever z is missing!
-    need_z = ~np.isfinite(z) & np.isfinite(beta) & np.isfinite(se) & (se > 0.0)
-    z = np.where(need_z, beta / np.where(need_z, se, 1.0), z)
+    for i, row in enumerate(rows):
+        ref, alt = text(row, col.get("ref")).upper(), text(row, col.get("alt")).upper()
+        rs = text(row, col.get("rsid"))
+        if plink2:
+            ref = text(row, at.get("omitted")).upper() or _other_allele(alt, ref, text(row, at["alt"]).upper(), f"{path}, variant {rs or i + 1}")
+        ch, pos_s = _norm_chr(text(row, col.get("chr"))), text(row, col.get("pos"))
+        name = rs.split(":")
+        if "pos" not in col and "chr" not in col and len(name) >= 2 and name[1].isdigit():  # METAL: only names, often chr:pos:...
+            ch, pos_s = _norm_chr(name[0]), name[1]
+        pos = int(float(pos_s)) if pos_s else i
+        variants.append({"chr": ch, "pos": pos, "rsid": rs or f"{ch}:{pos}:{ref}:{alt}", "ref": ref, "alt": alt, "eaf": float(eaf[i])})
     return {
         "variants": variants,
         "variant_ids": [v["rsid"] for v in variants],
@@ -345,6 +376,13 @@ def read_sumstats(path: str | os.PathLike[str]) -> dict[str, Any]:
     }
 
 
+def _need_alleles(effect: Any, other: Any, whose: str) -> None:
+    """Without both alleles the direction of an effect cannot be known, and it is not guessed."""
+    missing = [name for name, there in (("effect allele (such as A1, ALT, EA or ALLELE1)", effect), ("other allele (such as A2, REF, NEA or ALLELE0)", other)) if not there]
+    if missing:
+        raise ValueError(f"{whose} lack the {' and the '.join(missing)}, which is needed to match the direction of the effects to the LD")
+
+
 def _match_allele_sign(
     ref_ss: str,
     alt_ss: str,
@@ -354,11 +392,11 @@ def _match_allele_sign(
     eaf_ld: float | None = None,
     palindromic_eaf_tol: float = 0.08,
 ) -> int | None:
-    """Return +1 (same direction), -1 (flipped allele/strand), or None (incompatible/ambiguous)."""
+    """Return +1 (same direction), -1 (flipped allele/strand), or None (incompatible/ambiguous). Missing alleles are an error."""
     r1, a1 = ref_ss.upper(), alt_ss.upper()
     r2, a2 = ref_ld.upper(), alt_ld.upper()
-    if not r1 or not a1 or not r2 or not a2:
-        return 1
+    _need_alleles(a1, r1, "the summary statistics")
+    _need_alleles(a2, r2, "the variants of the LD panel")
 
     if _is_palindromic(r2, a2):
         if {r1, a1} != {r2, a2}:
@@ -404,6 +442,10 @@ def harmonize_sumstats_ld(
     n_ss = np.asarray(sumstats["n"], dtype=np.float64) if sumstats.get("n") is not None else None
     eaf_ss = np.asarray(sumstats["eaf"], dtype=np.float64) if sumstats.get("eaf") is not None else None
 
+    if len(ss_vars) and len(ld_variants):  # a whole column is missing; single variants without alleles are left out below
+        _need_alleles(any(v.get("alt") for v in ss_vars), any(v.get("ref") for v in ss_vars), "the summary statistics")
+        _need_alleles(any(v.get("alt", v.get("a1")) for v in ld_variants), any(v.get("ref", v.get("a2")) for v in ld_variants), "the variants of the LD panel")
+
     # Index sumstats rows by (chr, pos) and by rsid for O(p) lookup!
     by_cp: dict[tuple[str, int], list[int]] = {}
     by_rs: dict[str, list[int]] = {}
@@ -435,6 +477,8 @@ def harmonize_sumstats_ld(
             if idx_s in used_ss:
                 continue
             sv = ss_vars[idx_s]
+            if not (r_ld and a_ld and sv.get("ref") and sv.get("alt")):
+                continue
             es = float(eaf_ss[idx_s]) if eaf_ss is not None else sv.get("eaf")
             sgn = _match_allele_sign(
                 str(sv.get("ref", "")), str(sv.get("alt", "")),

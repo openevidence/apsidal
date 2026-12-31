@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.20.1] - 2026-12-30
+
+### Fixed
+- **Wrong effect directions when reading some summary statistics.** If you read PLINK 2 or SAIGE files with 0.20.0, read them again:
+  - PLINK 2 `.glm.*`: effects belong to `A1`, which can be `REF` as well as `ALT`; 0.20.0 took `ALT`. Rows for covariates are now left out.
+  - SAIGE: effects belong to `Allele2`; 0.20.0 took `Allele1`, and read the score `Tstat` as a z-score.
+  - REGENIE and BOLT-LMM: `ALLELE0` was not read, so effects were not aligned to the panel.
+- **Missing alleles are an error.** Matching to a panel used to assume that the effect alleles agree if a file did not name both alleles.
+- **Odds ratios:** files with `OR` and a standard error of its logarithm are read as `log(OR)`. A file with effects but no standard error now says so.
+- **Effects per allele in exports:** the FinnGen `mean` and `sd` and the Open Targets `beta` were on the z-score scale. They are per allele if the standard errors are known, which `finemap()` and `finemap_multi_ancestry()` now keep in the result (`se`); the exporters also accept them. With several cohorts, variants that one of them lacks are left without an effect per allele. Effects inside a result stay on the z-score scale.
+- z is always beta / se where both are given.
+
 ## [0.20.0] - 2026-12-30
 
 ### Added

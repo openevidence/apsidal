@@ -51,6 +51,7 @@ class FineMapResult:
     n_iter: int
     diagnostics: dict[str, Any] = field(default_factory=dict)
     variant_ids: list[str] | None = None
+    se: np.ndarray | None = None  # standard errors per allele, if known: effects here are on the z-score scale, times se they are per allele
 
     def _variant_id_list(self) -> list[str]:
         p = len(self.pip)
@@ -76,8 +77,19 @@ class FineMapResult:
             return np.sqrt(var)
         return np.zeros(p, dtype=np.float64)
 
+    def _per_allele(self, se: Any = None) -> np.ndarray:
+        """Factor from the z-score scale to effects per allele: the standard errors, or 1 if there are none (NaN where one is missing)."""
+        p = len(self.pip)
+        se = self.se if se is None else se
+        if se is None:
+            return np.ones(p, dtype=np.float64)
+        s = np.asarray(se, dtype=np.float64)
+        if s.shape != (p,):
+            raise ValueError(f"se must be 1D of length {p}, got shape {s.shape}")
+        return np.where(np.isfinite(s) & (s > 0.0), s, np.nan)
+
     def to_dataframe(self) -> Any:
-        """Return a variant-level pandas DataFrame (or zero-dep table if pandas is unavailable)."""
+        """Return a variant-level pandas DataFrame (or zero-dep table if pandas is unavailable). Effects are on the z-score scale."""
         vids = self._variant_id_list()
         cs_id = self._cs_membership()
         sd = self._posterior_sd()
@@ -101,8 +113,15 @@ class FineMapResult:
         prefix: str | os.PathLike[str],
         *,
         variants_meta: list[dict[str, Any]] | None = None,
+        se: np.ndarray | None = None,
     ) -> dict[str, str]:
-        """Write FinnGen finemapping-pipeline compatible `.snp` and `.cred` TSV files."""
+        """Write FinnGen finemapping-pipeline compatible `.snp` and `.cred` TSV files.
+
+        mean and sd are per allele if the standard errors are known: from se, or from finemap() if it was given them. Otherwise they
+        are on the z-score scale.
+        """
+        per_allele = self._per_allele(se)
+        num = lambda v: f"{v:.6g}" if math.isfinite(v) else "NA"
         pfx = Path(prefix)
         pfx.parent.mkdir(parents=True, exist_ok=True)
         snp_path = Path(f"{pfx}.snp")
@@ -132,7 +151,7 @@ class FineMapResult:
                 lp_flag = "1" if float(cs_obj.get("min_abs_corr", cs_obj.get("purity", 1.0))) < 0.5 else "0"
             snp_lines.append(
                 f"{vids[j]}\t{ch}\t{pos}\t{a1}\t{a2}\t{float(self.pip[j]):.6g}\t{int(cs_id[j])}\t"
-                f"{float(self.beta_mean[j]):.6g}\t{float(sd[j]):.6g}\t{lp_flag}"
+                f"{num(float(self.beta_mean[j] * per_allele[j]))}\t{num(float(sd[j] * per_allele[j]))}\t{lp_flag}"
             )
         snp_path.write_text("\n".join(snp_lines) + "\n", encoding="utf-8")
 
@@ -160,8 +179,13 @@ class FineMapResult:
         *,
         study_id: str = "APSIDAL_STUDY",
         locus_id: str | None = None,
+        se: np.ndarray | None = None,
     ) -> str:
-        """Write Open Targets `gentropy` StudyLocus schema Parquet (falls back to JSONL if pyarrow is absent)."""
+        """Write Open Targets `gentropy` StudyLocus schema Parquet (falls back to JSONL if pyarrow is absent).
+
+        beta is per allele if the standard errors are known (se, or those that finemap() was given), otherwise on the z-score scale.
+        """
+        per_allele = self._per_allele(se)
         out_p = Path(path)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         vids = self._variant_id_list()
@@ -177,11 +201,13 @@ class FineMapResult:
                 if 0 <= j < p:
                     pp_j = float(self.alpha[l_idx - 1, j]) if (l_idx - 1 < self.alpha.shape[0]) else float(self.pip[j])
                     lbf_j = float(self.lbf_variable[l_idx - 1, j]) if (l_idx - 1 < self.lbf_variable.shape[0]) else 0.0
+                    b_j = float(self.mu[l_idx - 1, j]) if (l_idx - 1 < self.mu.shape[0]) else float(self.beta_mean[j])
+                    b_j *= float(per_allele[j])
                     locus_rows.append({
                         "variantId": vids[j],
                         "posteriorProbability": pp_j,
                         "logBF": lbf_j,
-                        "beta": float(self.mu[l_idx - 1, j]) if (l_idx - 1 < self.mu.shape[0]) else float(self.beta_mean[j]),
+                        "beta": b_j if math.isfinite(b_j) else None,
                     })
             records.append({
                 "studyLocusId": sl_id,

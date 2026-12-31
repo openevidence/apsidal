@@ -43,23 +43,28 @@ def _load_ld_and_variants(path: str) -> tuple[np.ndarray, list[dict[str, Any]] |
     return apsidal.read_ld(p), None
 
 
-def _load_sumstats_for_ld(ss_path: str, ld_path: str) -> tuple[np.ndarray, np.ndarray, list[str], list[dict[str, Any]] | None, np.ndarray | None]:
+def _known(se: np.ndarray) -> np.ndarray | None:
+    return se if np.any(np.isfinite(se)) else None
+
+
+def _load_sumstats_for_ld(ss_path: str, ld_path: str) -> tuple[np.ndarray, np.ndarray, list[str], list[dict[str, Any]] | None, np.ndarray | None, np.ndarray | None]:
+    """z, R, names, variants, sample sizes, standard errors"""
     import apsidal
 
     ss = apsidal.read_sumstats(ss_path)
     R, ld_vars = _load_ld_and_variants(ld_path)
     if ld_vars is not None:
         hm = apsidal.harmonize_sumstats_ld(ss, ld_vars, R)
-        return hm["z"], hm["R"], hm["variant_ids"], hm["variants"], hm["n"]
+        return hm["z"], hm["R"], hm["variant_ids"], hm["variants"], hm["n"], _known(hm["se"])
     if len(ss["z"]) != len(R):
         raise ValueError(
             f"{ss_path} has {len(ss['z'])} variants and {ld_path} {len(R)}; an LD matrix without variant names must list the same variants in the same order"
         )
-    return ss["z"], R, ss["variant_ids"], ss["variants"], ss["n"]
+    return ss["z"], R, ss["variant_ids"], ss["variants"], ss["n"], _known(ss["se"])
 
 
 def _align(files: list[tuple[Any, ...]], keep_all: bool) -> dict[str, Any]:
-    """Bring several (z, R, ids, variants, n) to one list of variants, each with one effect allele.
+    """Bring several (z, R, ids, variants, n, se) to one list of variants, each with one effect allele.
 
     Files are matched by position and alleles (by name if there is no position). keep_all: every variant of any file, NaN where a file
     lacks it; otherwise only those that all files have.
@@ -70,7 +75,7 @@ def _align(files: list[tuple[Any, ...]], keep_all: bool) -> dict[str, Any]:
     ids: list[str] = []
     at: dict[Any, list[int]] = {}
     maps: list[dict[int, tuple[int, float]]] = []  # for every file: place in the merged list -> place in the file, sign
-    for _, _, vids, variants, _ in files:
+    for _, _, vids, variants, *_ in files:
         m: dict[int, tuple[int, float]] = {}
         for i, v in enumerate(variants):
             chrom = _norm_chr(v.get("chr", ""))
@@ -92,8 +97,8 @@ def _align(files: list[tuple[Any, ...]], keep_all: bool) -> dict[str, Any]:
     use = [k for k in range(len(merged)) if keep_all or all(k in m for m in maps)]
     if not use:
         raise ValueError("the files have no variant in common")
-    out: dict[str, Any] = {"z": [], "R": [], "n": [], "variants": [merged[k] for k in use], "ids": [ids[k] for k in use]}
-    for (z, R, _, _, n), m in zip(files, maps):
+    out: dict[str, Any] = {"z": [], "R": [], "n": [], "se": [], "variants": [merged[k] for k in use], "ids": [ids[k] for k in use]}
+    for (z, R, _, _, n, se), m in zip(files, maps):
         here = [a for a, k in enumerate(use) if k in m]
         src = [m[use[a]][0] for a in here]
         sign = np.array([m[use[a]][1] for a in here])
@@ -101,20 +106,22 @@ def _align(files: list[tuple[Any, ...]], keep_all: bool) -> dict[str, Any]:
         zu[here] = np.asarray(z, dtype=np.float64)[src] * sign
         Ru = np.eye(len(use))
         Ru[np.ix_(here, here)] = np.asarray(R)[np.ix_(src, src)] * np.outer(sign, sign)
-        nu = None
-        if n is not None:
-            nu = np.full(len(use), np.nan)
-            nu[here] = np.asarray(n, dtype=np.float64)[src]
         out["z"].append(zu)
         out["R"].append(Ru)
-        out["n"].append(nu)
+        for name, values in (("n", n), ("se", se)):
+            full = None
+            if values is not None:
+                full = np.full(len(use), np.nan)
+                full[here] = np.asarray(values, dtype=np.float64)[src]
+            out[name].append(full)
     return out
 
 
 def _fm_json_dict(res: Any, variants: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     return {
         "pip": res.pip.tolist(),
-        "beta_mean": res.beta_mean.tolist(),
+        "beta_mean": res.beta_mean.tolist(),  # z-score scale; times se: per allele
+        "se": None if res.se is None else [float(s) if np.isfinite(s) else None for s in res.se],
         "lbf": res.lbf.tolist(),
         "sigma2": float(res.sigma2),
         "converged": bool(res.converged),
@@ -193,9 +200,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.cmd == "finemap":
-        z, R, vids, vmeta, n_arr = _load_sumstats_for_ld(args.sumstats, args.ld)
+        z, R, vids, vmeta, n_arr, se = _load_sumstats_for_ld(args.sumstats, args.ld)
         res = apsidal.finemap(
-            z, R, n=n_arr, coverage=args.coverage, variant_ids=vids,
+            z, R, n=n_arr, se=se, coverage=args.coverage, variant_ids=vids,
             n_threads=args.n_threads, seed=args.seed,
         )
         out_p = Path(args.out)
@@ -217,6 +224,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         res = apsidal.finemap_multi_ancestry(
             al["z"], al["R"], coverage=args.coverage, variant_ids=al["ids"],
             n_list=al["n"] if all(x is not None for x in al["n"]) else None,
+            se_list=al["se"] if all(x is not None for x in al["se"]) else None,
             n_threads=args.n_threads, seed=args.seed,
         )
         out_p = Path(args.out)

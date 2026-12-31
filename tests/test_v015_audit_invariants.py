@@ -11,7 +11,7 @@ import apsidal._engine as eng
 
 
 def test_version_and_public_exports() -> None:
-    assert apsidal.__version__ == "0.20.0"
+    assert apsidal.__version__ == "0.20.1"
     for sym in (
         "finemap", "finemap_batch", "finemap_multi_ancestry",
         "coloc", "coloc_batch", "coloc_multi", "link_genes",
