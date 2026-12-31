@@ -1,26 +1,21 @@
 #!/usr/bin/env python3
-"""One-command reproducible open benchmark & 5-class null verification suite for APSIDAL.
+"""Benchmarks and null checks of APSIDAL on simulated data.
 
-Usage:
-  Offline quick verification (<60 s, zero downloads):
-    python3 benchmarks/reproduce.py --quick [--out results.json]
+Everything is simulated here, with block-structured LD: nothing is downloaded, and no file is read. For a quick check of every
+main function see reproduce_public.py beside this script.
 
-  Full open benchmark suite (downloads public 1000 Genomes / GWAS Catalog / Ensembl data
-  into --data-dir and optionally compares head-to-head against R susieR if installed):
-    python3 benchmarks/reproduce.py --all --data-dir ./data [--out results.json]
+    python3 benchmarks/reproduce.py --quick [--out results.json]   # under a minute
+    python3 benchmarks/reproduce.py --all [--out results.json]     # more and larger regions; also runs susieR if R and susieR are installed
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
-import math
 import shutil
 import subprocess
-import sys
+import tempfile
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -29,18 +24,7 @@ import numpy as np
 import apsidal
 
 
-# Official public HTTPS endpoints for --all mode (zero private paths or credentials)
-PUBLIC_ENDPOINTS = {
-    "gwas_catalog_lipids_ldlr": (
-        "https://www.ebi.ac.uk/gwas/rest/api/singleNucleotidePolymorphisms/rs6511720/associations?projection=associationBySnp"
-    ),
-    "ensembl_grch38_ldlr_region": (
-        "https://rest.ensembl.org/overlap/region/human/19:10900000-11350000?feature=gene;content-type=application/json"
-    ),
-    "1kg_grch38_chr19_readme": (
-        "https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/data_collections/1000G_2504_high_coverage/working/20220422_3202_phased_SNV_INDEL_SV/README_1kGP_3202_phased_panel.txt"
-    ),
-}
+N_STUDY = 50_000  # people in the simulated GWAS; its z-scores are drawn directly on the z scale
 
 
 def _det_seed(tag: str) -> int:
@@ -98,60 +82,63 @@ def _sim_sample_ld(R_pop: np.ndarray, n_ref: int, rng: np.random.Generator) -> n
     return R_hat
 
 
-def _fetch_public_cache(data_dir: Path, timeout_s: int = 20) -> dict[str, Any]:
-    """Download & locally cache official public metadata into --data-dir."""
-    data_dir.mkdir(parents=True, exist_ok=True)
-    manifest: dict[str, Any] = {}
-    for key, url in PUBLIC_ENDPOINTS.items():
-        ext = ".json" if ("ensembl" in key or "gwas_catalog" in key) else ".txt"
-        dest = data_dir / f"{key}{ext}"
-        if dest.exists() and dest.stat().st_size > 0:
-            manifest[key] = {"status": "cached", "path": str(dest), "bytes": dest.stat().st_size}
-            continue
-        req = urllib.request.Request(url, headers={"User-Agent": "apsidal-reproduce/0.20", "Accept": "application/json,text/plain"})
-        try:
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                raw = resp.read()
-            dest.write_bytes(raw)
-            manifest[key] = {"status": "downloaded", "url": url, "path": str(dest), "bytes": len(raw)}
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            manifest[key] = {"status": "skipped_offline", "url": url, "error": str(exc)}
-    return manifest
+def _pure(sets: list[list[int]], R: np.ndarray) -> list[list[int]]:
+    """Credible sets in which every pair of variants has |r| of at least 0.5 (susieR's min_abs_corr)."""
+    return [s for s in sets if s and float(np.min(np.abs(R[np.ix_(s, s)]))) >= 0.5]
 
 
-def _try_susier_baseline(z: np.ndarray, R: np.ndarray, n: int) -> dict[str, Any] | None:
-    """Optional textbook susieR::susie_rss head-to-head when Rscript + susieR are installed."""
+SUSIE_R = """
+suppressPackageStartupMessages(library(susieR))
+folder <- commandArgs(TRUE)[1]; n <- as.numeric(commandArgs(TRUE)[2]); loci <- as.integer(commandArgs(TRUE)[3]); show <- function(name, i, fit) {
+  sets <- susie_get_cs(fit, coverage = 0.95, min_abs_corr = 0.5, Xcorr = R)$cs
+  cat(name, i, paste(format(susie_get_pip(fit), digits = 10, scientific = TRUE, trim = TRUE), collapse = ","), paste(vapply(sets, function(s) paste(s - 1, collapse = ","), ""), collapse = ";"), sep = "|"); cat("\\n")
+}
+run <- function(z, R) susie_rss(z = z, R = R, n = n, L = 10, estimate_residual_variance = FALSE)
+for (i in seq_len(loci) - 1) {
+  z <- scan(file.path(folder, paste0("z", i, ".txt")), quiet = TRUE); R <- as.matrix(read.table(file.path(folder, paste0("R", i, ".txt")))); dimnames(R) <- NULL
+  show("susie_rss", i, run(z, R))
+  s <- min(max(estimate_s_rss(z, R, n = n), 0), 0.99)  # how much the LD disagrees with the z-scores
+  show("susie_rss_estimate_s", i, run(z, (1 - s) * R + s * diag(length(z))))
+  q <- kriging_rss(z, R, n = n)$conditional_dist; wrong <- which(q$logLR > 2 & abs(q$z) > 2)  # likely allele flips, as in susieR's vignette
+  z[wrong] <- -z[wrong]; show("susie_rss_kriging", i, run(z, R))
+}
+"""
+
+
+def _susier(loci: list[tuple[np.ndarray, np.ndarray]]) -> dict[str, list[tuple[np.ndarray, list[list[int]]]]] | None:
+    """PIPs and credible sets of susieR::susie_rss() for external LD, plain and with its two checks of the LD; None if it is not installed."""
     rscript = shutil.which("Rscript")
-    if rscript is None:
+    if rscript is None or subprocess.run([rscript, "-e", "library(susieR)"], capture_output=True).returncode != 0:
         return None
-    check = subprocess.run(
-        [rscript, "-e", "quit(status=ifelse(requireNamespace('susieR', quietly=TRUE), 0, 1))"],
-        capture_output=True, text=True,
-    )
-    if check.returncode != 0:
-        return None
-    import tempfile
+    out: dict[str, list[tuple[np.ndarray, list[list[int]]]]] = {}
     with tempfile.TemporaryDirectory() as td:
-        td_p = Path(td)
-        np.savetxt(td_p / "z.txt", z, fmt="%.10g")
-        np.savetxt(td_p / "R.txt", R, fmt="%.10g")
-        r_code = (
-            f"z <- scan('{td_p}/z.txt', quiet=TRUE); "
-            f"R <- as.matrix(read.table('{td_p}/R.txt')); "
-            f"fit <- susieR::susie_rss(z=z, R=R, n={int(n)}, L=10); "
-            f"cat(paste(fit$pip, collapse=','), '\\n', length(fit$sets$cs), '\\n', sep='')"
-        )
-        run = subprocess.run([rscript, "-e", r_code], capture_output=True, text=True, timeout=60)
-        if run.returncode != 0:
-            return None
-        lines = [ln.strip() for ln in run.stdout.strip().splitlines() if ln.strip()]
-        pip = np.array([float(x) for x in lines[0].split(",")], dtype=np.float64)
-        n_cs = int(lines[1]) if len(lines) > 1 else 0
-        return {"pip": pip, "n_cs": n_cs}
+        for i, (z, R) in enumerate(loci):
+            np.savetxt(Path(td) / f"z{i}.txt", z, fmt="%.12g")
+            np.savetxt(Path(td) / f"R{i}.txt", R, fmt="%.12g")
+        (Path(td) / "run.R").write_text(SUSIE_R, encoding="utf-8")
+        run = subprocess.run([rscript, str(Path(td) / "run.R"), td, str(N_STUDY), str(len(loci))], capture_output=True, text=True)
+    if run.returncode != 0:
+        raise RuntimeError(f"susieR failed: {run.stderr[-500:]}")
+    for line in run.stdout.splitlines():
+        name, _, pip, sets = line.split("|")
+        out.setdefault(name, []).append((np.array(pip.split(","), dtype=np.float64), [[int(j) for j in s.split(",")] for s in sets.split(";") if s]))
+    return out
+
+
+def _score(results: list[tuple[np.ndarray, list[list[int]]]], truths: list[set[int]]) -> dict[str, float]:
+    y = np.concatenate([[int(j in c) for j in range(len(pip))] for (pip, _), c in zip(results, truths)])
+    found = sum(len(c & {j for s in sets for j in s}) for (_, sets), c in zip(results, truths))
+    right = [bool(c & set(s)) for (_, sets), c in zip(results, truths) for s in sets]
+    return {
+        "recall": round(found / float(sum(map(len, truths))), 4),
+        "coverage": round(float(np.mean(right)), 4) if right else 1.0,
+        "auprc": round(_auprc(y, np.concatenate([pip for pip, _ in results])), 4),
+        "n_sets": len(right),
+    }
 
 
 def run_null_suite(quick: bool) -> dict[str, Any]:
-    """Run all 5 mandatory null & invariance classes."""
+    """Checks without a signal, and of what must not change the result."""
     n_rep = 8 if quick else 20
     p = 60
     R = _make_ar_ld(p, rho=0.80, n_blocks=3)
@@ -228,67 +215,36 @@ def run_null_suite(quick: bool) -> dict[str, Any]:
                 fps += 1
         c5[f"p{ps}_fp"] = fps
 
-    return {"c1_depth": c1, "c2_shuffle": c2, "c3_seed": c3, "c4_role_swap": c4, "c5_structureless": c5}
+    return {"no_signal": c1, "reordered_or_flipped": c2, "other_seeds": c3, "swapped_order": c4, "no_ld_no_signal": c5}
 
 
 def run_open_benchmarks(quick: bool, compare_susier: bool) -> dict[str, Any]:
-    """Run open-protocol benchmarks across finemap, coloc, insample, qtl, cohorts, and V2G."""
+    """Benchmarks on simulated signals for each main function."""
     n_loci = 6 if quick else 20
     p = 100 if quick else 150
     R_pop = _make_ar_ld(p, rho=0.85, n_blocks=4)
     L_pop = np.linalg.cholesky(R_pop + 1e-8 * np.eye(p))
     rng = np.random.default_rng(_det_seed("apsidal_open_benchmarks"))
 
-    # 1. Mismatched-LD + 1% allele-flip fine-mapping (with optional textbook susieR comparison)
-    fm_hits = fm_cs = fm_cov = fm_null_fp = 0
-    fm_y, fm_s = [], []
-    sus_hits = sus_cs = 0
-    sus_y, sus_s = [], []
-    sus_avail = False
+    # 1. LD from a separate panel of 400 people, and one flipped allele
+    loci, truths, ours, null_fp = [], [], [], 0
+    c1, c2 = p // 4, (3 * p) // 4
     for i in range(n_loci):
-        c1, c2 = p // 4, (3 * p) // 4
         z = 8.0 * R_pop[:, c1] - 6.5 * R_pop[:, c2] + L_pop @ rng.standard_normal(p)
-        # 1% allele flip on a non-causal variant + finite-sample reference LD (n_ref=400)
         R_ref = _sim_sample_ld(R_pop, 400, rng)
-        flip_idx = (c1 + 3) % p
-        z_obs = z.copy()
-        z_obs[flip_idx] *= -1.0
-        res = apsidal.finemap(z_obs, R_ref, seed=i + 1)
-        truth = {c1, c2}
-        y_vec = np.zeros(p, dtype=np.int64); y_vec[[c1, c2]] = 1
-        fm_y.append(y_vec); fm_s.append(res.pip)
-        found = set()
-        for cs in res.credible_sets:
-            fm_cs += 1
-            hit = truth.intersection(cs["variants"])
-            if hit:
-                fm_cov += 1
-                found.update(hit)
-        fm_hits += len(found)
-        # Null check
-        z_null = L_pop @ rng.standard_normal(p)
-        if len(apsidal.finemap(z_null, R_ref, seed=i + 100).credible_sets) > 0:
-            fm_null_fp += 1
-        if compare_susier and i < 5:
-            sr = _try_susier_baseline(z_obs, R_ref, n=400)
-            if sr is not None:
-                sus_avail = True
-                sus_y.append(y_vec); sus_s.append(sr["pip"])
-                sus_cs += sr["n_cs"]
-                sus_hits += int(sr["pip"][c1] >= 0.5) + int(sr["pip"][c2] >= 0.5)
-
-    finemap_summary: dict[str, Any] = {
-        "n_loci": n_loci,
-        "recall": round(fm_hits / float(2 * n_loci), 4),
-        "coverage": round(fm_cov / float(max(fm_cs, 1)), 4) if fm_cs else 1.0,
-        "auprc": round(_auprc(np.concatenate(fm_y), np.concatenate(fm_s)), 4),
-        "null_fp": fm_null_fp,
-    }
+        z[(c1 + 3) % p] *= -1.0
+        res = apsidal.finemap(z, R_ref, seed=i + 1)
+        loci.append((z, R_ref))
+        truths.append({c1, c2})
+        ours.append((res.pip, [[int(j) for j in s["indices"]] for s in res.credible_sets]))
+        null_fp += len(apsidal.finemap(L_pop @ rng.standard_normal(p), R_ref, seed=i + 100).credible_sets) > 0
+    finemap_summary: dict[str, Any] = {"n_loci": n_loci, **_score(ours, truths), "null_fp": null_fp}
+    pure = _score([(pip, _pure(sets, R)) for (pip, sets), (_, R) in zip(ours, loci)], truths)
+    finemap_summary.update({f"filtered_{k}": pure[k] for k in ("recall", "coverage", "n_sets")})  # without loosely linked sets, as susieR
+    susie: dict[str, Any] = {}
     if compare_susier:
-        if sus_avail:
-            finemap_summary["susieR_rss_subset_auprc"] = round(_auprc(np.concatenate(sus_y), np.concatenate(sus_s)), 4)
-        else:
-            finemap_summary["susieR_rss"] = "skipped (install R + susieR: Rscript -e \"install.packages('susieR')\")"
+        fits = _susier(loci)
+        susie = {k: _score(v, truths) for k, v in fits.items()} if fits else {"susieR": {"skipped": "needs R with the package susieR"}}
 
     # 2. Colocalization (shared vs distinct vs null)
     col_y, col_h4 = [], []
@@ -396,6 +352,7 @@ def run_open_benchmarks(quick: bool, compare_susier: bool) -> dict[str, Any]:
 
     return {
         "finemap_mismatched_flip": finemap_summary,
+        **{f"  same loci, {k}": v for k, v in susie.items()},
         "coloc": coloc_summary,
         "finemap_insample_k3": insample_summary,
         "finemap_qtl": qtl_summary,
@@ -405,7 +362,7 @@ def run_open_benchmarks(quick: bool, compare_susier: bool) -> dict[str, Any]:
 
 
 def _print_summary(report: dict[str, Any]) -> None:
-    print(f"\n=== APSIDAL {report['apsidal_version']} Open Reproducibility Suite ({report['mode']}) ===")
+    print(f"\n=== APSIDAL {report['apsidal_version']} on simulated data ({report['mode']}) ===")
     print(f"Wall time: {report['wall_s']:.2f} s\n")
     print(f"{'Benchmark / Check':<32} {'Summary'}")
     print("-" * 78)
@@ -421,34 +378,26 @@ def _print_summary(report: dict[str, Any]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Reproduce APSIDAL open benchmarks and 5-class null calibration checks."
+        description="Benchmarks and null checks of APSIDAL on simulated data."
     )
     mode_grp = parser.add_mutually_exclusive_group(required=True)
-    mode_grp.add_argument("--quick", action="store_true", help="Offline quick verification (<60 s, zero downloads).")
-    mode_grp.add_argument("--all", action="store_true", help="Full open benchmark suite (downloads public datasets into --data-dir).")
-    parser.add_argument("--data-dir", type=Path, default=Path("./data"), help="Directory to cache downloaded public datasets (used with --all).")
+    mode_grp.add_argument("--quick", action="store_true", help="Few, small regions (under a minute).")
+    mode_grp.add_argument("--all", action="store_true", help="More and larger regions; also runs susieR if it is installed.")
     parser.add_argument("--out", type=Path, default=None, help="Optional output path to write results JSON.")
     args = parser.parse_args(argv)
 
     t0 = time.perf_counter()
-    public_cache: dict[str, Any] = {}
-    if args.all:
-        public_cache = _fetch_public_cache(args.data_dir)
-
     nulls = run_null_suite(quick=args.quick)
     benches = run_open_benchmarks(quick=args.quick, compare_susier=args.all)
     wall_s = round(time.perf_counter() - t0, 2)
 
     report: dict[str, Any] = {
-        "apsidal_version": getattr(apsidal, "__version__", "0.20.0"),
+        "apsidal_version": apsidal.__version__,
         "mode": "quick" if args.quick else "all",
         "wall_s": wall_s,
         "benchmarks": benches,
         "null_classes": nulls,
     }
-    if public_cache:
-        report["public_downloads"] = public_cache
-
     _print_summary(report)
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)

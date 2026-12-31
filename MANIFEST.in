@@ -1,4 +1,4 @@
-include LICENSE README.md METHOD.md CLAIM.md CHANGELOG.md C3_CONSTANT_AUDIT.md CITATION.cff pyproject.toml setup.py
+include LICENSE README.md METHOD.md CHANGELOG.md CITATION.cff pyproject.toml setup.py
 recursive-include src/apsidal/csrc *.cpp *.hpp
 include src/apsidal/py.typed
-include figures/*.png benchmarks/numbers.json benchmarks/verify_numbers.py benchmarks/reproduce.py
+include benchmarks/reproduce.py benchmarks/reproduce_public.py

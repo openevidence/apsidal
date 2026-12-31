@@ -6,9 +6,9 @@ Part of [Panbiota](https://github.com/openevidence/panbiota) — OpenEvidence's 
 
 APSIDAL maps likely causal genetic variants from GWAS summary statistics, multi-ancestry cohorts, or individual-level genotypes without manual tuning knobs. It runs on CPU through NumPy, SciPy, and a portable multithreaded C++20 accelerator (with an automatic pure-Python fallback).
 
-![APSIDAL fine-mapping robustness, colocalization, and null calibration](figures/fig1_finemap_robustness.png)
+![Fine-mapping accuracy, colocalization, false calls and speed of APSIDAL](https://raw.githubusercontent.com/openevidence/apsidal/main/figures/fig1_finemap_robustness.png)
 
-*This plate was measured on an earlier release. The limit of 12 causal variants per region that its notes mention is gone.*
+*This figure compares APSIDAL 0.16.0 with 0.14.1, not with other tools. The limit of 12 causal variants per region that its notes mention is gone.*
 
 ## Why use APSIDAL
 
@@ -19,7 +19,7 @@ Out-of-sample linkage disequilibrium (LD) panels, allele flips, uneven per-varia
 - **Individual-level eQTLs & crowded loci:** Includes a dedicated matrix-free sampler for individual-level cis-eQTLs (`finemap_qtl`) and exact in-sample LD regions with up to 127 signals (`finemap_insample`), alongside Ledoit-Wolf shrinkage (`Panel`) for same-population panels.
 - **Direct `.pbx` single-cell ingestion:** Reads local or HTTP(S) Range `.pbx` v1 single-cell files directly into `finemap_qtl()` and `coloc()` with no extra required dependencies.
 - **Signals or a polygenic background:** `finemap()` weighs every set of signals against a background of many small effects. It also returns the sets it holds back for this reason, each with the probability that it is a signal (`res.withheld_credible_sets`).
-- **Calibrated under the null:** Keeps false credible sets at zero across pure fine-mapping nulls and eliminates false distinct-signal calls across colocalization null suites.
+- **Few false calls without a signal:** In simulated regions without any signal, `finemap()` gave no credible set, also with allele flips or a panel of another ancestry. A strong polygenic background is harder: see the limitations below.
 
 ## Installation
 
@@ -27,7 +27,7 @@ Out-of-sample linkage disequilibrium (LD) panels, allele flips, uneven per-varia
 pip install apsidal
 ```
 
-Linux (x86-64) and macOS 15 or newer (Apple silicon) get a prebuilt wheel; elsewhere pip compiles the C++ code if there is a compiler. To install from source using only the pure-Python fallback without compiling C++, set `APSIDAL_PURE_PYTHON=1`. Optional extras install CUDA support (`pip install "apsidal[cuda]"`), or development tools (`pip install "apsidal[dev]"`).
+Linux (x86-64) and macOS 15 or newer (Apple silicon) get a prebuilt wheel; elsewhere pip compiles the C++ code if there is a compiler. To install from source using only the pure-Python fallback without compiling C++, set `APSIDAL_PURE_PYTHON=1`. APSIDAL runs on the CPU only. `pip install "apsidal[dev]"` adds the development tools; Parquet exports need `pyarrow`.
 
 ## Quick Start
 
@@ -66,38 +66,56 @@ v2g = apsidal.link_genes(res, variant_pos, genes_df, eqtl_coloc=eqtl_results)
 
 For donor-pseudobulk `.pbx` eQTL mapping, `sample_ids` is required whenever `donor_col` is passed (and multi-cell-per-donor files without `donor_col` are rejected) so genotype rows align explicitly by donor ID without silent misalignment or pseudoreplication. Command-line helpers are also available via `apsidal pbx-info` and `apsidal finemap-qtl --pbx`.
 
-## Headline Results
+## Results
 
-The two benchmark plates summarize APSIDAL against real `susieR` and prior baselines on 1000 Genomes GRCh38 LD blocks, real public GWAS loci, and simulated eQTL genes (full provenance in [benchmarks/numbers.json](benchmarks/numbers.json) and [CLAIM.md](CLAIM.md)):
+All results come from public data: LD of the 1000 Genomes Project (GRCh38) with simulated signals, and published GWAS loci.
 
-- **Higher recall under panel mismatch and errors:** Recovers causal variants in 19 of 21 lipid/immune/heart GWAS loci and 16 of 17 additional disease loci, while improving recall across mismatched-ancestry, small-panel, allele-flip, and outlier stress tests.
-- **Stronger multi-signal colocalization:** Reaches 0.893 AUROC on pooled multi-signal pairs with zero false distinct-signal calls across 1,250 colocalization null pairs.
-- **Crowded exact-LD loci & cis-eQTLs:** `finemap_insample()` reaches 82% causal recall at 50 signals per region against 36% for `susieR` (`L = 50`) with zero false sets under inflated exact-LD nulls; `finemap_qtl()` improves cis-eQTL AUPRC (0.360 vs 0.326) and credible-set coverage (96% vs 91%) with zero false sets across 150 permuted and heavy-tailed nulls.
-- **Any number of signals and cohorts:** With exact LD, `finemap()` separated nearly all of 25, 35 and 60 strong signals in simulated regions, each in its own narrow credible set. With a separate panel of 2,000 people and some flipped alleles it separated most of them, though one region in ten resolved poorly. `finemap_multi_ancestry()` was checked with up to 50 cohorts.
-- **Matrix-free large-locus support & gene linking:** `finemap()` accepts dense arrays, sparse CSR matrices, `FactoredLD(X)`, and `LinearOperator` inputs across regions up to 50,000 variants using exact column-contraction spanning trees (2.8x faster tree build and 3.3x lower tree memory at 50,000 variants). `finemap_insample()` takes `FactoredLD(X)` too and never builds the matrix when there are more variants than people: 25,000 variants in 500 people take about 2 seconds and 0.8 GB. Credible sets go on to Noisy-OR distance-and-length-balanced gene linking.
+- **Real GWAS loci:** in 14 to 16 of 17 disease loci, depending on the random seed, the known variant is inside a credible set. Many of these sets are wide: the median holds 37 variants, and the known variant is the top one in 4 loci.
+- **Colocalization:** with one to three random signals per trait, `coloc()` tells shared from distinct signals better than `coloc.susie` (AUROC 0.84 against 0.80). When a weak shared signal sits beside strong distinct ones, `coloc.susie` does better (0.63 against 0.55). With one signal per trait, `coloc.abf` is the best of the three.
+- **Crowded regions with exact LD:** with 50 signals per region, `finemap_insample()` finds 82% of them against 36% for `susieR` with `L = 50`, but takes minutes instead of seconds.
+- **eQTLs:** `finemap_qtl()` finds 88% of the causal variants of simulated genes against 84% for `susieR`, and 96% of its sets hold one against 91%.
+- **Large regions:** `finemap()` takes up to 50,000 variants as a dense or sparse matrix, `FactoredLD(X)` or a `LinearOperator`. `finemap_insample()` with `FactoredLD(X)` handles 25,000 variants in 500 people in about 2 seconds and 0.8 GB.
 
-![Causal variants found, credible-set coverage, AUPRC, and runtime for finemap_qtl, finemap_insample, and Panel](figures/fig3_insample_qtl_benchmarks.png)
+![Causal variants found, share of right credible sets, AUPRC and time of finemap_qtl, finemap_insample and Panel against susieR](https://raw.githubusercontent.com/openevidence/apsidal/main/figures/fig3_insample_qtl_benchmarks.png)
+
+*Measured with APSIDAL 0.17.0 and susieR 0.14.2.*
 
 ## How It Works
 
-For summary statistics with external LD, `finemap()` fits a causal-block Bayesian model over a Chow-Liu spanning tree of the reference panel. Each variant can act as a true causal signal, a local LD mismatch or allele flip, or an isolated outlier, and multi-chain reversible MCMC explores active configurations while integrating out local background noise. `coloc()` evaluates pairwise shared versus distinct hypotheses on canonical tree innovations with smooth background-scale shrinkage and sample-overlap estimation. When individual genotypes or exact in-sample LD are available, `finemap_qtl()` and `finemap_insample()` collapse causal effects and noise scale analytically under a Normal-Jeffreys likelihood with parallel tempering and return purity-filtered credible sets. See [METHOD.md](METHOD.md) for the complete mathematical derivation.
+For summary statistics with external LD, `finemap()` fits a causal-block Bayesian model over a Chow-Liu spanning tree of the reference panel. Each variant can act as a true causal signal, a local LD mismatch or allele flip, or an isolated outlier, and multi-chain reversible MCMC explores active configurations while integrating out local background noise. `coloc()` evaluates pairwise shared versus distinct hypotheses on canonical tree innovations with smooth background-scale shrinkage and sample-overlap estimation. When individual genotypes or exact in-sample LD are available, `finemap_qtl()` and `finemap_insample()` collapse causal effects and noise scale analytically under a Normal-Jeffreys likelihood with parallel tempering and return purity-filtered credible sets. See [METHOD.md](https://github.com/openevidence/apsidal/blob/main/METHOD.md) for the complete mathematical derivation.
 
-## Choosing the Right Function & Limitations
+## Choosing the right function
 
-- **Use `finemap(z, R)`** whenever LD comes from a separate or mismatched reference panel, with any number of signals or cohorts, or for small individual-genotype eQTL cohorts (`n <= 150`).
-- **Use `finemap_insample(z, R)`** for exact in-sample LD with up to 127 signals, and **`finemap_qtl(X, y)`** for moderate-to-large individual-genotype cis-eQTL cohorts (`n >= 300`).
-- **Crowded regions need large panels:** With 25 or more strong signals, a separate panel of about 2,000 people separates most of them; with 500 people most stay merged or are withheld.
-- **Known tradeoffs:** Exact reversible MCMC is slower than variational approximations on dense 50-signal regions (minutes vs seconds) in exchange for higher recall and lower false-positive rates. With a strong polygenic background and no single signal, `finemap_insample()` still gave false credible sets in 4 of 10 simulated regions with real LD, and `finemap()` in 1 of 8: where many small effects are likely, prefer `finemap()`. At sample sizes of several hundred thousand, `finemap()` can hold back real signals as possible background: look at `withheld_credible_sets`. Use `fit_cohorts([Same(...)])` when exact in-sample summary statistics or LD matrices have been rounded or contain missing variants.
+- **`finemap(z, R)`** for LD from a separate or mismatched panel, with any number of signals or cohorts, and for small eQTL cohorts (150 people or fewer).
+- **`finemap_insample(z, R)`** for exact LD from the study itself, with up to 127 signals.
+- **`finemap_qtl(X, y)`** for genotypes and expression of about 300 people or more.
+- **`fit_cohorts([Same(...)])`** for exact LD or statistics that were rounded or lack some variants.
 
-## Documentation, Citation & License
+## Limitations and trade-offs
 
-- **Release history & prior benchmark tables:** [CHANGELOG.md](CHANGELOG.md)
-- **Mathematical formulation:** [METHOD.md](METHOD.md)
-- **Verification contracts & open constants:** [CLAIM.md](CLAIM.md) · [Open Constants Audit](C3_CONSTANT_AUDIT.md)
-- **Citation:** See [CITATION.cff](CITATION.cff)
-- **License:** Apache-2.0. Copyright 2026 Alexander Tarashansky, OpenEvidence.
+- **Loosely linked credible sets:** `susieR` drops credible sets in which some pair of variants has |r| below 0.5 (`min_abs_corr = 0.5`). `finemap()` keeps them, because with a mismatched panel they are often all the data can say. This raises its recall, so compare the two with the same filter: `[s for s in res.credible_sets if s["purity"] >= 0.5]`. Filtered this way, `finemap()` can find fewer signals than `susieR`. `finemap_insample()` and `finemap_qtl()` do filter, at `min_purity=0.5`.
+- **Wide sets with a mismatched panel:** the more the panel differs from the study, the wider the sets. Tens of variants are common.
+- **Many small effects:** with a strong polygenic background and no single signal, `finemap_insample()` gave false credible sets in 4 of 10 simulated regions with real LD, and `finemap()` in 1 of 8. Where many small effects are likely, prefer `finemap()`.
+- **Very large studies:** at several hundred thousand people, `finemap()` can hold back real signals as possible background. Look at `res.withheld_credible_sets`.
+- **Crowded regions need large panels:** with 25 or more strong signals, a separate panel of about 2,000 people separates most of them. With 500 people, most stay merged or are held back.
+- **Speed:** sampling is slower than variational methods such as `susieR`, most of all in crowded regions.
+- **CPU only:** there is no GPU version.
 
-Reproduce the open benchmarks and null checks with `python3 benchmarks/reproduce.py --quick` (offline, <60 s) or `python3 benchmarks/reproduce.py --all --data-dir ./data`.
+## Reproduce
+
+```bash
+python3 benchmarks/reproduce_public.py   # checks every main function on simulated data, in seconds
+python3 benchmarks/reproduce.py --quick  # simulated benchmarks and checks without a signal, under a minute
+```
+
+`reproduce.py --all` runs more regions and compares with `susieR` if R and the package are installed. Both scripts are self-contained and download nothing: [reproduce_public.py](https://github.com/openevidence/apsidal/blob/main/benchmarks/reproduce_public.py), [reproduce.py](https://github.com/openevidence/apsidal/blob/main/benchmarks/reproduce.py).
+
+## Documentation and license
+
+- [Method and derivations](https://github.com/openevidence/apsidal/blob/main/METHOD.md)
+- [Changelog](https://github.com/openevidence/apsidal/blob/main/CHANGELOG.md)
+- [Citation file](https://github.com/openevidence/apsidal/blob/main/CITATION.cff)
+- Apache-2.0. Copyright 2026 Alexander Tarashansky, OpenEvidence.
 
 ## Citation
 

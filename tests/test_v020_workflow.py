@@ -963,4 +963,4 @@ def test_source_package_holds_what_the_readme_runs(tmp_path) -> None:
     subprocess.run([sys.executable, "-c", f"from setuptools.build_meta import build_sdist; build_sdist({str(tmp_path)!r})"], cwd=src, check=True, capture_output=True)
     with tarfile.open(next(tmp_path.glob("*.tar.gz"))) as tf:
         names = {n.split("/", 1)[-1] for n in tf.getnames()}
-    assert {"benchmarks/reproduce.py", "benchmarks/verify_numbers.py", "benchmarks/numbers.json"} <= names
+    assert {"benchmarks/reproduce.py", "benchmarks/reproduce_public.py", "METHOD.md", "CHANGELOG.md"} <= names

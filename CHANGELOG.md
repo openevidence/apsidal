@@ -64,591 +64,355 @@
 ## [0.19.0] - 2026-12-29
 
 ### Added
-- **Multi-cohort, rounded-input & patchy-LD consortium fine-mapping (`apsidal._cohorts`):** Added `Same`, `Others`, `CohortPanel`, `CohortMatrix`, `CohortMixture`, `makeup()`, `measured_in()`, `fit_cohorts()`, and `coloc_cohorts()` backed by an FP64 `own` error-column seam and `|r| >= 0.5` purity filter in `apsidal_insample.cpp` plus a statistically equivalent pure-Python twin (`0` C++ calls under `APSIDAL_DISABLE_NATIVE=1`). Handles rounded `beta/se`, quantized `z` / `float16` `R`, missing variants, per-variant sample sizes (`share="auto"`), standard-error-only ancestry inference (`CohortMixture(..., f=None, d=d)`), wrong-origin LD refusal, and extreme single-variant typos with zero-leakage analytic default priors and `0.0` variant/cohort/sign-flip invariance.
-- **Bit-exact backward compatibility:** Preserves `0.000000e+00` drift vs `v0.18.0` across `finemap()`, `finemap_insample()`, `finemap_qtl()`, and `coloc()` when called with complete exact inputs.
+- Multi-cohort fine-mapping and colocalization via `fit_cohorts()`, `coloc_cohorts()`, `CohortPanel`, `CohortMatrix`, `CohortMixture`, `Same`, `Others`, `makeup()`, and `measured_in()`, with a statistically equivalent pure-Python fallback.
+- Support in cohort analyses for rounded `beta`/`se`, quantized `z` scores, float16 LD matrices (`R`), missing variants, per-variant sample sizes (`share="auto"`), and standard-error-only ancestry inference (`CohortMixture(..., f=None, d=d)`).
+- Refusal of wrong-origin LD matrices and handling of extreme single-variant typos in cohort analyses, with analytic default priors and invariance to variant order, cohort order, and sign flips.
+- Bit-exact backward compatibility with 0.18.0 for `finemap()`, `finemap_insample()`, `finemap_qtl()`, and `coloc()` when called with complete exact inputs.
 
-### Security & Hardening
-- **`.pbx` shard pre-allocation DoS guard (`apsidal._pbx:_validate_shard_table`):** Validates `raw_i <= 2 GiB` and `4 * rows + nnz * (width + 1) <= raw_i` before allocating CSR buffers or decompressing shards, turning malformed high-`nnz` headers into instant `PbxError` with zero memory spike.
-- **Aligned C++20 FFI buffers (`apsidal._engine`, `apsidal._insample`):** Enforced `np.require(..., requirements=("C", "A"))` across native buffer boundaries for `NumPy 2.x` unaligned view safety, plus minor typing (`cell_type: str | Sequence[str] | None`) and Clang `#pragma omp simd` guard polishes.
+### Fixed
+- Malformed `.pbx` shard headers now raise `PbxError` before memory allocation or decompression, preventing memory spikes.
+- Unaligned NumPy 2 array views are now safely handled by native routines.
+- Updated type annotations for `cell_type` to `str | Sequence[str] | None`.
 
 ## [0.18.0] - 2026-12-29
 
-### Added & Improved
-- **Exact column-contraction factored Chow-Liu MST (`apsidal_core.cpp`, `Reference.tree()`):** Replaced the previous multi-pass slab Boruvka/top-k path with an exact column-contraction factored MST honoring `n_threads` (`2.82x` faster tree construction `5.90 -> 2.09 s` and `3.31x` lower tree peak RSS `841.1 -> 254.0 MiB` at `p = 50,000, rank = 50`, end-to-end `19.23 -> 15.80 s`, `1t == 8t` exact, `0.0` Kruskal weight gap) plus zero-OOM tiled `min_abs_block()` purity scoring; removed the two orphaned C++ slab helpers.
-- **Noisy-OR + log-length-balanced variant-to-gene linking (`apsidal._link`):** Updated `link_genes()` to aggregate multi-variant evidence via Noisy-OR with smooth log-length body balancing (`0.6467 -> 1.0000` on the 300-locus long-intronic/3'UTR/short-vs-mega stress suite, `+35.3 pp`; `0.3333 -> 0.8967` on tight close-rival stress; `0.0` variant, gene, and duplicated-tissue permutation drift).
-- **In-sample reference-LD diagnostic (`finemap_insample()`):** Added `diagnostics["reference_ld_suspected"]` flagging likely mismatched external LD panels passed to `finemap_insample()`.
+### Added
+- Added `diagnostics["reference_ld_suspected"]` to `finemap_insample()` to flag likely mismatched external reference LD panels.
 
-### Fixed (Including Breaking `.pbx` Safety Guard)
-- **Mandatory `.pbx` donor alignment & anti-pseudoreplication (`apsidal._pbx`, `_insample.py`, `_api.py`):** Passing a `.pbx` input with `donor_col` now requires explicit `sample_ids` (preventing silent lexicographic genotype-row scrambling); passing a multi-cell-per-donor `.pbx` without `donor_col` (including multi-label `cell_type` sequences) now raises `ValueError`; duplicate `gene/name` or `gene/id` lookups raise `PbxError`; and `read_pbx_expression(..., donor_col=None)` hoists `reader.barcodes()` out of the per-cell loop (`O(n_cells)` instead of `O(n_cells^2)`, `2.05 s` on 48,772-cell `SRR37077292.pbx`).
-- **Bit-exact fine-mapping & colocalization parity:** `0.000000e+00` drift vs `v0.17.1` across all 12 `open_eval --mode full` metrics and all 1,850 colocalization pairs (`POOLED_360` AUROC `0.8929`, `75` TP / `1` FP@0.50, `34` TP / `0` FP@0.80, `5/1,250` H4, `0/1,250` H3, `lbf5` `p1_per_snp`-invariance `1.78e-15`).
+### Changed
+- Replaced `Reference.tree()` with an exact, thread-independent Chow-Liu minimum spanning tree honoring `n_threads`, cutting build time by 2.8x and peak memory by 3.3x with unchanged fine-mapping and colocalization outputs.
+- Switched purity scoring to tiled computation to prevent out-of-memory errors.
+- Updated `link_genes()` to combine multi-variant evidence using Noisy-OR and smooth log-length gene-body balancing, improving long intronic, 3'UTR, and close-rival gene prioritization without variant, gene, or duplicated-tissue order sensitivity.
+- Breaking change: passing a `.pbx` input with `donor_col` now requires explicit `sample_ids` to prevent silent genotype-row scrambling.
+
+### Fixed
+- Prevented pseudoreplication by raising `ValueError` when a multi-cell-per-donor `.pbx` input is passed without `donor_col`, including with multi-label `cell_type` sequences.
+- Raised `PbxError` on duplicate `gene/name` or `gene/id` lookups in `.pbx` inputs.
+- Fixed quadratic scaling in `read_pbx_expression()` when `donor_col=None` so reading scales linearly with cell count.
 
 ## [0.17.1] - 2026-12-28
 
 ### Added
-- **Zero-dependency `.pbx` v1 single-cell ingestion (`apsidal._pbx`, `apsidal._cli`):** Direct local and HTTP(S) Range `.pbx` reading (`PbxReader`, `PbxError`, `pbx_summary`, `read_pbx_expression`, `pbx_to_eqtl_z`) supporting `finemap_qtl(X, pbx_path, gene=...)`, `coloc(z_gwas, pbx_path, R, X2=..., gene2=...)`, and the `apsidal` CLI (`apsidal pbx-info`, `apsidal finemap-qtl --pbx`). Delegates to `panbiota-pbx` / `panbiota-atlas` when installed with zero new mandatory dependencies; strips held-back legacy trajectory blocks, preserves exact float64 fractional EM counts and proteomics missing `NaN`s, enforces name/ID-only gene lookup, and supports `pbx-manifest/v1` `cell_mask` filtering and `meta["coordinates"]`.
+- Direct local and HTTP(S) Range `.pbx` single-cell ingestion (`PbxReader`, `PbxError`, `pbx_summary`, `read_pbx_expression`, `pbx_to_eqtl_z`) with no new mandatory dependencies, delegating to `panbiota-pbx` or `panbiota-atlas` when installed.
+- `.pbx` input support in `finemap_qtl()` (with `gene`), `coloc()` (with `X2` and `gene2`), and the CLI (`apsidal pbx-info`, `apsidal finemap-qtl --pbx`).
+- `.pbx` reader support for exact float64 fractional EM counts, missing proteomics `NaN` values, name- or ID-only gene lookup, `cell_mask` filtering, `meta["coordinates"]`, and stripping legacy trajectory blocks.
 
 ### Fixed
-- **Multi-ancestry `Signals._report()` lead containment & masked `n_list` isolation:** Guaranteed `cs["lead"] in cs["indices"]` after closest-draw residual reassignment with variant-permutation invariance, and restricted `finemap_engine()` `k_list` max sample size strictly to observed (`~gone[d]`) variants so masked `NaN`-`z` entries never leak into `know[d]`.
-- **In-sample & QTL numerical edge polish:** Tightened `finemap_qtl()` covariate retention to `1e-14 * ||C_j||_2` (eliminating false covariate drops at `+1e12` shifts and `1e-13` scales), padded `record["mass"]` rows when the highest `classes` ID occurs exclusively on monomorphic `diag(R) == 0` SNPs so `learn_insample_priors()` never raises a shape error, and aligned `p == 1, coverage=0.0` with `p >= 2` (`0` credible sets).
+- Ensured multi-ancestry credible set lead variants always belong to their credible set indices after residual reassignment, invariant to variant ordering.
+- Restricted multi-ancestry maximum sample-size tracking to observed variants so variants with masked `NaN` z-scores are excluded.
+- Tightened covariate retention scaling in `finemap_qtl()` so covariates with very large shifts or tiny scales are not falsely dropped.
+- Fixed a shape error in `learn_insample_priors()` when the highest `classes` ID occurs only on monomorphic variants.
+- Made single-variant fine-mapping with zero `coverage` return no credible sets, matching multi-variant behavior.
 
 ## [0.17.0] - 2026-12-28
 
-### Added — Individual-Level Cis-eQTL (`finemap_qtl`), Dense In-Sample GWAS (`finemap_insample`, `K <= 127`) & Ledoit-Wolf `Panel(R)`
-- **Matrix-free cis-eQTL engine (`apsidal.finemap_qtl(X, y, covariates=...)`):** Ahead-of-time C++20/OpenMP collapsed Normal-Jeffreys sampler (plus exact pure-Python `backend="numpy"` reference twin with 0 C++ calls) with a bounded LRU cache of LD rows and purity+coverage-filtered credible sets (`real >= coverage`, `purity >= min_purity`). On 50 genes (`p = 2,000, n = 450, K = 1..4`, genotypes simulated from real 1000G EUR LD), beats real `susieR 0.14.2` (`L = 10`) on AUPRC (`0.3600` vs `0.3259`), 95% CS recall (`0.8780` vs `0.8374`, `108/123` vs `103/123`), and coverage (`0.9554` vs `0.9107`), with `0/100` permuted-expression and `0/50` Blom rank-INT $t_3$ null CS false positives (vs `1/150` for `susieR 0.14.2`), method-only runtime `0.586` s/gene against `0.454` s for `susieR` (`0.181` s/gene on nulls vs `0.266` s for `susieR`), and `p = 5,000` scaling (`0.803` s signal, `240.15` MiB peak RSS).
-- **Dense in-sample GWAS (`apsidal.finemap_insample(z, R)`) & Ledoit-Wolf (2020) `Panel(R)`:** Exact ordered-tuple slot-permutation detailed balance (`||pi P - pi||_1 <= 1e-13`), reversible-jump ISIR, DEO parallel tempering, and unified Ledoit-Wolf (2020) analytical nonlinear shrinkage (`panel_n=`). On synthetic block-AR(1) exact-LD regions (`p = 600, K = 12..50`), reaches `0.8240` (`412/500`, coverage `0.9975`, AUPRC `0.9946`, `464 TP / 1 FP` at `PIP >= 0.9`, `419.4` s/region) at `K = 50` versus `0.0080` for `v0.16.0` and `0.3560` (`173 TP`) for `susieR 0.14.2` (`L = 50`), with `0/100` false CS on real-1000G exact-LD nulls under `1.6x`/`2.0x` variance inflation (vs `6/100` for `susieR 0.14.2`). On finite same-pop panels, `Panel(R)` leads AUPRC at `n' = 1,000` (`0.2924`, `0/25` nulls) while trailing `v0.16.0` and `susieR` on recall at `n' = 500` and `n' = 1,000`.
-- **Empirical-Bayes prior learning (`apsidal.learn_insample_priors(fits)`):** Multi-class, multi-scale prior table estimation with safe pure-null guards.
+### Added
+- `finemap_qtl(X, y, covariates=...)` adds matrix-free individual-level cis-eQTL fine-mapping with credible-set filtering (`coverage`, `min_purity`) and a `backend="numpy"` option, improving AUPRC, recall, coverage, and null false-positive control over susieR on simulated genes.
+- `finemap_insample(z, R)` adds dense in-sample GWAS fine-mapping for up to 127 causal variants, achieving higher recall in dense synthetic regions and fewer false credible sets on inflated exact-LD nulls than susieR.
+- `Panel(R)` adds Ledoit-Wolf analytical nonlinear shrinkage (via `panel_n=`) for reference LD panels, achieving the highest AUPRC with zero null false positives on 1,000-sample same-population panels.
+- `learn_insample_priors(fits)` adds empirical-Bayes estimation of multi-class, multi-scale prior tables with guards for pure-null datasets.
 
-### Fixed & Compatibility
-- Restored backward-compatible positional `n` in `finemap(z, R, n)` (`0.0` drift vs keyword `n=`).
-- Fixed pure-Python `_PyData` per-variant `self.pv` variance scaling (`0.0` native impact).
-- Verified `0.0` bit-exact native parity vs `v0.16.0` (`4x` balanced 1t median runtime `442.07 -> 441.73` s, peak RSS `486.07 -> 485.03` MiB), `130/130` native & `126/126` pure-Python (`+4` C++ skips, zero `-k`) `pytest -W error`, `6/6` compilers+UBSan `0` warnings/`0` UB/`0.0` parity, and `0` new C3 cliffs.
+### Fixed
+- Restored backward-compatible positional `n` in `finemap(z, R, n)`, matching results from the keyword `n=` argument.
+- Fixed per-variant variance scaling in the pure-Python backend, with no effect on native C++ results.
+
+### Known limitations
+- `finemap_qtl` is slower than susieR on genes containing causal signals, averaging 0.586 s per gene.
+- `finemap_insample` is slow on very dense multi-signal regions, taking 419.4 s per region in the densest benchmark.
+- `Panel(R)` has lower recall than the previous release and susieR on finite same-population reference panels up to 1,000 samples.
 
 ## [0.16.0] - 2026-12-28
 
-### Unified Causal-Block Fine-Mapping & Smooth $O(p)$ Chow-Liu Colocalization Engine
-- **Complete engine consolidation (`-4,185` net lines in `src/apsidal/`, `-30.5%` Python AST numeric literals `5,695 -> 3960`, open sensitive constants `33 -> 8` with `0` sensitivity cliffs):** Retired legacy variational IBSS modules (`_finemap.py`, `_multi.py`, `_meta_n.py`, `_pairs.py`, `_coloc.py`) in favor of one unified C++20/OpenMP + pure-Python causal-block Chow-Liu engine (`115/115` native and `112/112` pure-Python `pytest -W error` passing with `3` explicit C++-accelerator skips; `16/16` reference parity groups including nested uneven-`n` `edges_shared` to `<1e-14`; `g++` OMP/no-OMP, `clang++` 18.1.3 OMP/no-OMP, and UBSan `-ftrivial-auto-var-init=pattern` zero warnings / zero UB / `0.0` parity).
-- **Multi-cohort fine-mapping upgrades:** Analytic missing-variant LD projection (`Gap`), per-variant sample-size and imputation-info scaling (`info_list`), small-cohort `-0.5*q` polygenic evidence correction, learned cross-cohort effect sharing (`agree`/`shared`), and clean omission of explicitly all-masked cohorts (preserving `0.0` single-cohort parity and exact `(M, p)` diagnostics even when all-masked cohorts and globally masked variants co-occur).
-- **Branchless zero-constant leave-one-out Bayes mixture for panel-unlinked (`UNSEEN`) variants:** Preserves `50/50` matched (`PIP = 1.000`) and `48/50` OOS (`PIP = 0.948–1.000`) recall on genuinely isolated causal variants while maintaining full protection on monomorphic reference-panel variants (Finnish 200-locus stress `0.2912` AUPRC / `0.9908` cov; Finnish 1-out / 3-out `0.2886 / 0.2421`; 4-split `S2b` `0.2868`; `S3` `0.791` recall).
-- **Smooth zero-cliff $O(p)$ Chow-Liu innovation colocalization (`coloc`, `coloc_batch`, `coloc_multi`):** Continuous positive-part James-Stein shrinkage of `log(sigma)` (applied identically in `coloc()` and `coloc_multi()`), continuous bivariate Gaussian overlap envelope under Sigma_0(rho) (vanishing identically at `rho = 0` with `|delta PP.H4| < 1e-5` between `rho = 0` and `rho = 1e-6`), exact component-pair multiplicity `1/(K1*K2)` + per-signal-pair `coloc_batch()` EM (`0/5` standalone and `0/5` batch false H4 on multi-signal H3 loci), once-per-trait joint `coloc_multi()` clustering (`0` phantom 3-trait clusters; calibrated `K=10` ties), and canonical permutation-, sign-flip-, and trait-swap-invariant ordering (`0/100` sim & `0/100` real role-swap FPs with `max |delta PP.H4| = 1.39e-17`).
-- **Outlier-resistant annotations, scale-free beta screening & replicate-invariant chromatin V2G:** Blom rank-normal continuous annotation standardization in both `finemap()` and `finemap_batch()` (immune to `1e6` outliers), `SD(Y)`-invariant `IQR(log(se * sqrt(n)))` (`0.05` threshold) in `check_beta_scale()` without allele frequencies, and $O(M \log M)$ 1D genomic interval-union `cov_sp` with deduplicated two-sided Normal(0, 1) `v_cis * v_var` in `link_genes()` (bit-exact `kappa` across 1/3/5/10 replicated tissues, `0/30` random wrong-gene Top-1 flips, distal-only enhancer links keep weight).
+### Added
+- Multi-cohort fine-mapping now supports analytic missing-variant LD projection, per-variant sample-size and imputation-info scaling (`info_list`), small-cohort polygenic correction, learned cross-cohort effect sharing, and clean omission of all-masked cohorts.
+- Leave-one-out Bayes mixture modeling for variants absent from the reference panel, preserving recall on isolated causal variants while guarding against monomorphic reference-panel variants.
 
-### Headline Paired Results vs `v0.14.1` (Single-Hardware Certified)
-- **Multi-signal colocalization (`360` pairs, full float64):** **`POOLED_360_MULTI` `0.6568 -> 0.8929` (`+23.61 pp`, 95% CI `+17.37` to `+29.62 pp`, `34/180` TP@0.80 @ `0/180` FP@0.80)**; `multi_1to3_120 = 0.9378`; `layered_unlinked_120 = 0.8875`; `layered_linked_120 = 0.8506`; `overlap_rho05_120 = 0.9969` (`0` FP); **`0 / 1,250` false H3 across all coloc null banks** (vs `30 / 1,250` in `v0.14.1`).
-- **Fine-mapping & Real GWAS:** Open-suite `real_gwas_gold_recall` `13/17 (76.5%) -> 16/17 (94.1%)`; separate 21-locus GWAS `17/21 -> 19/21` (`19–21/21` across 6 seeds); `oos_amr` `0.2152 -> 0.3267`; `disjoint_nref251` `0.2991 -> 0.4432`; `large_matched_p1400` `0.2759 -> 0.3102`; `flip_1pct` `0.3470 -> 0.4441`; Finnish 200-locus stress `0.2294 -> 0.2912` (`0.9908` cov); moderate-SNR `0.2651 -> 0.3745`; 4-split recall `+6.0` to `+51.5 pp` across all 7 families; full multi-suite peak RSS **`700.1 -> 532.5 MiB` (`-23.9%`)**.
-- **Null calibration (all 5 classes):** `0/1,414` pure fine-mapping nulls (`0/150` open, `0/1,000` `S5a-e`, `0/30` uneven-n, `0/100` cross-ancestry, `0/120` isolated outliers, `0/14` structureless `1k–50k`), `0/1,250` coloc H3 (`5/1,250` H4: `3/150` on `inf150` and `2/250` on `inf250`), `0.0` exact perm/sign/tie/interleaved/trait-swap drift (`max |delta PP.H4| = 1.39e-17` across 100 sim + 100 real role swaps), 6-seed PIP>=0.5 flip share `0.0136%` (`1000G`) / `0.0538%` (`real_gwas_21`).
+### Changed
+- Replaced legacy variational IBSS modules with a unified causal-block Chow-Liu engine (C++ and pure Python), improving fine-mapping recall on real GWAS loci (16/17 vs 13/17) and out-of-sample LD.
+- Rebuilt `coloc()`, `coloc_batch()`, and `coloc_multi()` with linear-time Chow-Liu innovations, continuous sample-overlap and shrinkage handling, per-signal-pair EM, and joint clustering, raising multi-signal colocalization accuracy by 23.6 percentage points.
+- Standardized continuous annotations with Blom rank-normal transformation in `finemap()` and `finemap_batch()` for outlier resistance, and made `check_beta_scale()` scale-free without requiring allele frequencies.
+- Updated `link_genes()` to use genomic interval unions so variant-to-gene linking remains invariant to replicated tissues while retaining distal-only enhancer weights.
 
-### Honest Tradeoffs vs `v0.14.1`
-- **Runtime & scaling memory:** Full multi-suite 1-thread median wall `83.03 -> 399.99 s` (`4.82x`); 4-split 4t `229.80 -> 1100.83 s`; `sparse_50k` 4t `8.48 -> 27.60 s` (`405.7 -> 628.6 MiB`); `factored_10k` 4t `1.57 -> 8.98 s` (`293.2 -> 367.0 MiB`).
-- **High-heritability polygenic stress:** `S5f` `5/200 -> 18/200`, `stress_4` `7/50 -> 12/50` (`0` PIP>0.9 vs `1` in `v0.14.1`), `poly672` `32/672 -> 92/672` (`83` in 6-causal mismatched).
-- **Single-SNP AUPRC / single-signal coloc / CS width:** Wider calibrated CSs trade modest AUPRC on `S1` (`-0.22 pp`), `S1b` (`-4.52 pp`), `S2c` (`-7.27 pp`), `S3` (`-4.72 pp`), `S4` (`-2.44 pp`), `EUR 3-out` (`-3.57 pp`), real GWAS med CS (`3 -> 9`) / Spearman (`0.5171 -> 0.3662`), `coloc_highld_oos` (`0.9856 -> 0.9467`), and `suite3_60` (`0.8933 -> 0.8111`).
+### Fixed
+- Fixed phantom multi-trait clusters in `coloc_multi()`, false H4 calls on multi-signal H3 loci, false H3 calls on null pairs (0/1,250 vs 30/1,250), and permutation, sign-flip, or trait-swap drift.
+
+### Known limitations
+- Runtime is substantially slower, taking roughly 4.8x longer in single-threaded runs and also slower on multi-threaded and large-region runs.
+- Peak memory is higher on large sparse or factored regions (reaching 628.6 MiB on large sparse loci), despite lower overall peak memory on typical benchmarks.
+- More false credible sets occur under high-heritability polygenic stress and multi-causal LD mismatch (92/672 in polygenic stress regions).
+- Calibrated credible sets are wider on real GWAS loci (median size 9), with lower rank correlation and modestly lower single-SNP AUPRC across several fine-mapping scenarios.
+- Accuracy is slightly lower on some single-signal and high-LD out-of-sample colocalization scenarios (dropping to 0.811 on one single-signal benchmark).
 
 ## [0.14.1] - 2026-12-26
 
 ### Fixed
-- **Float64 Rounding Tolerance & Per-Variant Isolation in `_partition_exact_aliases` (`src/apsidal/_spectral.py`):** Replaced bit-exact `|R_ij| == 1.0` / `np.array_equal` checks with Higham's float64 inner-product rounding bound `min(1e-12, 64 * eps * sqrt(p))`, strict unit-diagonal validation (`|diag(R) - 1| <= tol`), preserved `<= 1e-12` off-diagonal $\ell_1$ isolation detection restricted to finite unit-diagonal rows (zero `Inf - Inf` warnings), and per-variant inconsistency isolation so a single non-matching pair no longer aborts compression for the rest of the locus. Standard float64 LD matrices from `np.corrcoef(G.T)` and `X.T @ X / n` with exact or sign-flipped duplicate genotypes now activate lossless `_AliasSpectralLD` compression cleanly (`2.66x` faster on `p = 1,400` with 50% flipped duplicates, `max |dPIP| = 0.0`, zero materialized `U`/`U2`).
-- **Additional Peak Memory & Real-1000G Speed Gains with 100% Lossless Parity:** Across 3x same-VM interleaved full multi-suite evaluations (`1t`), median runtime improves from 75.72 s to 71.59 s (-5.5%) and median peak RSS drops a further 10.8% (778.0 MiB -> 694.0 MiB, -84.0 MiB) with 0 diffs across all 12 primary metrics. Total 4-split runtime (2,292 loci, 4t) drops from 244.33 s to 224.25 s (1.090x faster) with all 7/7 families bit-identical (`max |dPIP| <= 2.80e-09`).
-- **Regression Tests:** Added 4 tests in `tests/test_v014_exact_alias_householder.py` covering `np.corrcoef`/`X.T @ X / n` activation and dense parity (`flip = 0.0` & `0.3`), 20 random permutations + sign flips (`< 1e-11`), single-pair non-abort isolation, near-duplicate rejection (`1 - 1e-8`, `1 - 1e-10`), negative/Inf-diagonal safety, and monomorphic off-diagonal dust isolation + `32x/64x/128x` flatness (`213` collected tests; `212` passed, `1` skipped in pure-Python under `-W error`).
-
-### Verification & Constant Audit
-- Zero new behavioral constants (`5,686 -> 5,695` Python AST numeric literals; Higham tolerance `0.5x / 2.0x` sweep `HARMLESS_FLAT` with `max |dPIP| = 0.0` across 45 real 1000G loci and synthetic; `33` open sensitive constants retained).
+- Replaced bit-exact LD equality checks with a float64 rounding tolerance so lossless exact-alias compression activates on standard LD matrices (such as from `np.corrcoef`) containing exact or sign-flipped duplicate genotypes.
+- Added per-variant inconsistency isolation so a single non-matching variant pair no longer aborts exact-alias compression for the rest of a locus.
+- Added strict unit-diagonal validation and restricted off-diagonal isolation checks to finite unit-diagonal rows, eliminating Inf - Inf warnings.
+- In benchmark evaluations, median runtime drops 5.5% and peak memory drops 10.8% (778.0 to 694.0 MiB), while 2,292-locus runtime improves 1.09x with lossless parity (maximum PIP difference at most 2.80e-09).
+- On a 1,400-variant locus with 50% sign-flipped duplicate genotypes, lossless LD compression runs 2.66x faster with zero change in posterior inclusion probabilities.
 
 ## [0.14.0] - 2026-12-26
 
-### Added
-- **Implicit Lossless Exact-Alias Householder Spectral Compression (`_spectral.py`, `-9` net LOC cleanup in `_finemap.py`, 1-line unused `U` drop in `_coloc.py`):** Exact orthogonal Householder quotient over perfectly collinear signed-duplicate variants (`|r| >= 1 - 1e-12`) with lazy `U`/`U2` materialization (`_AliasSpectralLD`). Across 3x same-VM interleaved single-thread full multi-suite evaluations, cuts median runtime from 104.22 s to 72.75 s (1.43x faster, -30.2%) and lowers median peak RSS from 1090.0 MiB to 781.7 MiB (-308.3 MiB / -28.3%). On cold 60 real 1000G blocks (1t), runs 1.32x faster (6.15 s -> 4.66 s) with zero materialized `U`/`U2` and zero changed credible sets (`max |dPIP| = 8.36e-13`).
-- **100% Lossless Parity Across Fine-Mapping, Colocalization & All 5 Null Classes:** Identical metrics across all 12 multi-suite evaluation benchmarks (`coloc_highld_oos_auroc = 0.9856`), all 7 families of the 4-split suite (1,092 signal loci, 1,200 null loci, `max |dPIP| <= 4.72e-9`), 480 unseen-seed OOS colocalization pairs (`max |dPP.H4| <= 1.35e-11`, 0 call flips), and every paired null class (`0/1,000` 4-split pure nulls, `0/150` open-tier true nulls, `1/970` colocalization null pairs (`120` H0/H1/H2, `500` shared-sample, `200` shared-artifact, `0/100` simulated-LD role swaps, `1/50` real-LD role swaps — identical in both `0.11.0` and `0.14.0`), `0/16` structureless nulls across `p = 2,600..50,000`, `0.0` shuffle delta).
-- **Regression Tests:** Added `tests/test_v014_exact_alias_householder.py` and `tests/test_native_loader_darwin.py` (`209` collected tests; `208` passed, `1` skipped in pure-Python under `-W error`).
-
-### Verification & Constant Audit
-- Zero new behavioral constants (`5,648 -> 5,686` Python AST numeric literals; `33` open sensitive constants retained) and zero regressions across all 41 metrics in the release comparison file.
+### Changed
+- Fine-mapping and colocalization now losslessly compress perfectly collinear variants (including opposite-sign duplicates), cutting runtime by about 30% (1.32x faster on 1000 Genomes blocks) and peak memory by about 28%.
+- Results remain unchanged across fine-mapping, colocalization, and null loci, with identical credible sets and colocalization calls and differences of at most 4.72e-9 for PIPs and 1.35e-11 for PP.H4.
 
 ## [0.11.0] - 2026-12-24
 
-- **LD-Mismatch-Aware Placement & Neighbor-Corroborated Allele Repair:** Unified trust-weighted LD-free placement (`M1`), smooth `K = 0` sub-calling ranking PIPs (`< 0.5`, `0` CSs), and neighbor-corroborated allele-mismatch repair (`R2`, subtracting `1.0`-SD background noise `sqrt(v_sig)` from both `pred` and `z_marg` and scaling mismatch variance with `2.0 * s_cau * w2_plus1 * coh * min(sh_s^2, z^2)`). Preserves existence (`lbf_new <= lbf_w`) below the entry threshold (active signals above entry can rise). On pooled 4-split open 1000G benchmarks, cross-ancestry AUPRC nearly doubles (`0.1336 -> 0.2629`, `+96.8%`, Cov `0.878 -> 0.924`, zero-PIP loci `41 -> 2`), `S2b` OOS Finnish rises `+24.8%` (`0.1865 -> 0.2328`, Cov `0.930 -> 0.948`), `S2c` OOS high-N rises `+16.4%` (`0.4093 -> 0.4765`, Cov `0.923 -> 0.929`), `Gate11` fresh 200-locus Finnish jumps `+64.3%` (`0.1369 -> 0.2249`, Cov `0.902 -> 0.956`, `z0 12 -> 0`, erased causals `31 -> 18`), `lown_100` jumps `+24.2%` (`0.2546 -> 0.3163`), `mod_snr_120` rises `+4.2%` (`0.2543 -> 0.2650`, Pow `0.537 -> 0.543`, Cov `0.946 -> 0.952`), and `S4` corrupt rises `0.442 -> 0.465` (`v2` Cov `0.966 -> 0.983`, `v2` Cross-Anc Cov `0.889 -> 1.000`). Achieves `0/60` (`9 SD`) and `0/60` (`20 SD`) dense + `0/10` (`20 SD`) sparse isolated-outlier false CSs under OOS LD.
-- **Matrix-Free 2-Effect Conditional-Gaussian Pair Kernel (`M3`):** Exact on dense and sparse LD and over the active candidate set (`top 512..2,048` within `20.0` nats of peak) on large `FactoredLD`, with exact `min_ev` upper-bound split pruning, rank-ordered near-tie orientation, `LinearOperator` support, and lock-safe weakref-identity near-field caching (`0` ASan/UBSan errors).
-- **Per-Variant Sample-Size Meta-Analysis (`M2`):** Passing a 1D vector `n` to `finemap()`, `coloc()`, `coloc_batch()`, or `coloc_multi()` activates raw-scale nested-cohort modeling (`z = D R b + eta`, `Cov(eta) = R * M`, `M_jk = min(d_j, d_k) / max(d_j, d_k)`) unified with `R2` repair, `M1` placement, and smooth `w_eq = mean(d_n)^4` pair blending. Lifts 5-cohort nested matched-LD AUPRC `+334%` to `+421%` (`0.089 -> 0.386` dev, `0.077 -> 0.399` held-out; Cov `0.37 -> 0.91/0.93`), OOS split `+113%` to `+203%`, and held-out OOS FIN `0.060 -> 0.068` (Cov `0.421 -> 0.462`; dev OOS FIN `0.087 -> 0.082`, Cov `0.439 -> 0.493`, Pow `0.167 -> 0.315`). Exact `Y Y^T` tier factorization and dense fallback give exact dense parity through `p <= 4,096` (`0/108` + `0/12` `FactoredLD` uneven-`n` null FPs); above `p > 4,096` when `k_tiers * r_cpl > 3,072`, falls back to a null-safe signal-subspace projection approximation (`~12–16 s / ~1.9–2.8 GB` at `500`-person `50k` panels, up to `~224–253 s / ~4.6–5.3 GB` at `2,000`-person panels).
-- **V2G-EB Gene Linking:** Tempered peak cis-contact background (`0.10 * max_g(w_g)^0.75`) improves real-GWAS Top-1 `70 -> 72 / 94` (`0.745 -> 0.766`), improving `17/18` suites with `0/180` chromatin-null flips.
-- **Null Calibration:** `S5a-e` `0/1,000`, `S5f` `5/200`, paired `NullOv` `0/500`, `role_swap` `0/100`, `Spikes` `0/200`, paired polygenic × mismatch `36 -> 35/672` on the fresh `blind_v3`-block bank (the original 672 bank also holds `50 -> 49/672`), heavy-tailed `t_3` `28/33` exact hold, `xanc_100` `2 -> 2`, `structureless` paired (`2.6k/10k/50k`) `0/5, 0/3, 0/5` + `20k` `0/3` (`v0.11.0` only), OOS isolated outliers `0 -> 0/60` (`9 SD`) & `0 -> 0/60` (`20 SD`) dense + `0/10` sparse, and paired uneven-`n` nulls `0 -> 1/100`.
-- **Honest Tradeoffs:** Real GWAS 21-gold mean PIP rises `0.371 -> 0.465` (med CS `4 -> 3`, recovered `18 -> 17`); `v2` OOS FIN power `0.433 -> 0.411`; `S2c` high-N power `0.806 -> 0.800`; `lown_100` power `0.558 -> 0.550` / cov `0.971 -> 0.970`; `S1b_k12` AUPRC `0.628 -> 0.627`; `lown_251` power `0.750 -> 0.733`; real 1000G odd-chromosome injected-outlier stress (`EUR 1-out` AUPRC `0.324 -> 0.316`, Cov `0.949 -> 0.920`; `EUR 3-out` AUPRC `0.392 -> 0.338`, Cov `0.957 -> 0.911`; `FIN 3-out` Cov `0.923 -> 0.865`, AUPRC `0.227 -> 0.228`; while `FIN 1-out` lifts AUPRC `0.142 -> 0.187` and Cov `0.916 -> 0.917`); paired runtimes increase `+6%` to `+31%` on dense/sparse `50k` and `2.5x–4.1x` on large `FactoredLD` (`8k` linked `0.858 -> 3.551 s`, `50k` linked `10.486 -> 35.123 s`); open sensitive-constant groups `24 -> 33` (`#25–#33`, `AST = 5,648`).
-- **Verification:** `206 passed` native & `205 passed, 1 skipped` pure-Python (`pytest -W error`); `g++` and `clang++` (both with and without OpenMP, `-Wall -Wextra -Werror`) pass with `0` warnings; `ASan + UBSan` clean across all 16 test files.
+### Added
+- Per-variant sample-size modeling for nested-cohort meta-analyses: pass a 1D vector `n` to `finemap()`, `coloc()`, `coloc_batch()`, or `coloc_multi()` to improve matched-LD and out-of-sample LD accuracy and coverage.
+- LD-mismatch-aware placement, neighbor-corroborated allele-mismatch repair, and smooth sub-threshold variant ranking PIPs (with zero credible sets) when no signal passes the entry threshold.
+- Matrix-free two-effect conditional-Gaussian pair evaluation, exact on dense and sparse LD and over active candidates on large `FactoredLD`, with `LinearOperator` support and lock-safe caching.
+
+### Changed
+- Cross-ancestry, out-of-sample LD, low-sample, and corrupted-LD fine-mapping gains higher accuracy and coverage, with cross-ancestry AUPRC nearly doubling and isolated out-of-sample LD outliers yielding zero false credible sets.
+- Gene linking uses a tempered peak cis-contact background, improving real-GWAS Top-1 accuracy from 70/94 to 72/94 without introducing chromatin-null flips.
+
+### Known limitations
+- Fine-mapping is slower on large dense and sparse regions, and runs up to 4.1x slower on large `FactoredLD` regions.
+- Above 4,096 variants when the tier factorization is large, uneven-`n` meta-analysis falls back to a signal-subspace approximation that can take several minutes and several gigabytes of memory on large reference panels.
+- Gold-standard real GWAS recovery drops by 1 locus despite higher mean PIP and smaller credible sets; power dips modestly on some low-sample, high-sample, and out-of-sample Finnish benchmarks, alongside minor AUPRC or coverage dips.
+- Under injected outliers in real reference regions, European AUPRC and coverage decline and Finnish multi-outlier coverage drops to 0.865, though Finnish single-outlier accuracy improves.
+- Paired uneven-`n` null benchmarks now produce 1% false credible sets where none appeared before, while other null benchmarks remain calibrated.
 
 ## [0.10.0] - 2026-12-23
 
-### Eliminated `1.05` Sparse Rank Cliff & Added Full-Spectrum Sparse/Operator Solver
-- Replaced the `1.05` `flat_tail`/`flat_spectrum` sparse rank-truncation heuristic (`2 -> 0` code occurrences) with exact `O(nnz)` connected-component block eigendecomposition + matrix-free full-spectrum Lanczos (`_spectral.py`, `_finemap.py`, `_coloc.py`, `_native.py`, `csrc/apsidal_core.cpp`) using Golub-Meurant quadrature stopping (`s_probe=0.05, tol_res=1e-3`), exact 48-step C++20 Gauss-Stieltjes repair diagonal refinement (`apsidal_csr_local_lanczos_subset_f64`), Student-`t` `nu=3` coordinate IRLS robust starting noise, `local_mismatch_scale=True` coloc cleaning, and zero-tuning localized/delocalized local-BFS per-mode `post_c0`.
-- Eliminated the banded `p=2,828 -> 2,829` matched jump (`1.000 -> 0.000`); across 60 mismatched multi-signal haplotype loci (`p=2,829`), sparse Lanczos matches dense on `59/60` loci (`17` vs `17` false, `336` vs `335` true; on 104 independent mismatched loci, `98/104` match dense with `465/0` vs `458/0` dense and `490/1` `v0.9.0` sparse). On 16 near-singular moving-average banded LD loci (`p=2,900`, 2 flips), exact 48-step repair refinement cuts false sets from `128` to `3` (vs `6` dense, `60 == 60` true, `0` warnings; `3/4` `2,828 -> 2,829` exact `0.0000`, `1/4` sensitive to `s_probe`/`tol_res` tracked as open Row `#22`); `coloc` flip+outlier shifts `> 0.5` drop to `0/12`, and all dense `diagnostics` keys are present (plus 2 sparse keys).
-- Banded `p=3,600` (`bw=10, rho=0.80`) sparse-vs-dense max `|dPIP|`: `0.864 -> 0.0372` on original 4 loci (`4/4` identical CSs, `10/1` vs `10/1` TP/FP; `v0.9.0` rank-64 was `13/2`) and `1.000 -> 0.0566` on newer 4 loci (`4/4` identical, `12/2` vs `12/2`). Paired real 1000G sparse-vs-dense tightens `5.96e-9 -> 3.86e-14` (`p=2,200`, `24/24` TP) and `2.30e-8 -> 8.89e-13` (`p=3,300`, `20/20` TP).
-- Matrix-free `p=50,000` (`bw=10`, `3x` paired) cuts peak `VmHWM` **`-37.5%` (`837.0 -> 523.2 MiB`)** with `0/5` nulls (`12.07 -> 3.99 s` on the white-noise seed-752 fixture, where full-spectrum mismatch estimation changes `n_cs` from `1 -> 0` [causal PIP `0.9998 -> 0.2725`], matching exact dense on `40/40` `p=4,000` white-noise seeds; on LD-consistent 1-signal noise where both versions recover `1/1` CS [`12/12` across seeds], `v0.10.0` runs `1.9–2.7x` faster [`4.80 -> 1.79 s` at 4 threads, `2.91 -> 1.52 s` at 8 threads], and `~3.1x` faster with `0` signals); `FactoredLD 50k n=250` runs `0.96 -> 0.93 s`; `sparse 10k rho=0.75` cuts RAM `-24.9%` (`358.3 -> 269.3 MiB`). Multi-signal (`K=6`) sparse runs slower than `v0.9.0` rank-64 (`p=50,000`: `10.32 -> 20.38 s`, `1.98x`; `p=10,000`: `2.26 -> 8.28 s`, `3.67x`, `6==6` CSs).
-- Fixed `_trim_ties` `IndexError`, `LinearOperator` positive-tie early stop, and C++ `tql_first_row` `r == 0` early-exit branch; added exact chunked `matmat` + BLAS-3 `eigh` crossover for full-rank `LinearOperator` (`p=2,500..3,600`: `0.0` vs dense), removed `avg_d > 256` sparse cutoff, and added exact Schur-Horn trace lower-bound `ValueError` guard at `p >= 32,768` allowing rank `<= 512` (inclusive) and fast-failing rank `>= 513` without `max_rank`.
+### Added
+- Full-spectrum sparse and operator solver using exact connected-component block eigendecomposition and matrix-free Lanczos, with robust starting noise estimation and local mismatch-scale cleaning for colocalization.
+- Matrix-free computation for colocalization, exact dense eigendecomposition crossover for full-rank `LinearOperator` inputs, and a `ValueError` guard for very large high-rank operators without `max_rank`.
 
-### Three Live-Release Edge-Case Fixes & Community PRs #16, #19, #20
-- **Exact `O(m)` equicorrelation invariance in `post_c0`:** Matérn-3/2 log-eigenvalue pooling on `(U^T b_l)^2` (`0.3539 -> 1.51e-14` full-rank `15/16`; `0.451 -> 0.0` singular `1.0`).
-- **Exact `0.5` purity boundary invariance:** `math.fsum` upper-triangle centered quadratic in `_finemap.py` & `_multi.py` (`37+42 -> 0+0` flips).
-- **Dead-slot pruning, blank-query `coloc_batch` guard, & thread-safe native loader:** Pruned `vl <= 0` slots in `post_c0`, guarded `coloc_batch` against empty inputs (`PP.H4 0.911 -> 0.033`), and serialized `_native._load_library()` under `_LOAD_LOCK`.
-- **Community PRs preserved verbatim:** PR #16 (`_link.py` missing-value/type guards), PR #19 (`_EIGH_CACHE` lock/accounting), and **PR #20 (`@kvnloo` — matrix-free `r_sq_matmat` in `_spectral.py` & `_coloc.py` + `tests/test_matrix_free_coloc_memory.py`)**.
+### Changed
+- Replaced the sparse rank-truncation heuristic, eliminating variant-count result jumps, sharply reducing false credible sets on near-singular LD with allele flips, and matching dense fine-mapping closely across banded, mismatched, and 1000G regions.
+- Sparse fine-mapping now includes all dense `diagnostics` keys (plus two sparse keys), cuts peak memory by up to 37.5% on large banded regions, and runs 1.9–3.1x faster on single-signal and null sparse regions.
 
-### Verification, blind status & Honest Tradeoffs vs `v0.9.0`
-- `PRE_BUMP_SHA = f55e7fee1d4985624ea6c038bd2ea09101889d3475a9abb665ea250540155fdc`, `POST_BUMP_SHA = 4c91d0efbfc3a826ef2e1320d527fae3d03275795c6a1bcba00ce286adde89d2`, Python AST numeric literals `2,827 -> 3,918` (`24` open cliffs + `3` accepted declared priors: `-1` `1.05` cliff eliminated, `+5` new sparse bounds `k >= 5`, `512/12`, `s_probe/tol_res`, `max_m_ref / max_m = 48`, `M_global = 72` honestly opened). `164/164` native & `163 passed, 1 skipped` pure-Python `pytest -W error` (all sparse/50k/10k/`K=6`/operator/link_genes suites ran fresh on `21b35f4b` (identical solver code to `4c91d0ef`); on strongly indefinite hard-banded LD `lam_min ~ -1.6..-3.0`, sparse Lanczos differs from dense on `8/56` loci at level accuracy vs truth, `0/76` on milder indefinite LD; under heavy `5–10` allele flips on near-singular LD, both sparse and dense degrade similarly: 5 flips `70/26` vs `68/38` dense, 10 flips `60/80` vs `49/104` dense; on sparse `coloc()` under strong signal, estimated sample overlap is attenuated [`0.27` vs `0.41` dense at true `0.5`], with `0/90` call changes and comparable behavior to `v0.9.0` sparse).
-- **blind status:** `0` new blind runs for `v0.10.0` (all `6/6` `gen_2` slots untouched). Prior `v0.9.0` completed Final `gen_1` blind runs `4/6` (positive Suite A generalization, `gen_1` retired at `4/4` per suite; `gen_2` Slot `0` baseline established on `v0.8.0`).
-- **Disclosed tradeoffs vs `v0.9.0` (`24` rows out of `554`, `0` null regressions):** 6-signal sparse `p=50,000` `10.32 -> 20.38 s` (`1.98x`) & `p=10,000` `2.26 -> 8.28 s` (`3.67x`); `sparse_50k_bw10` white-noise seed-752 `n_cs` `1 -> 0` (exact dense matches sparse on `40/40` `p=4,000` white-noise seeds; LD-consistent 1-sig recovers `12/12` in both); `LinearOperator` exact dense crossover `p=3,600` `0.373 -> 5.468 s` (`268 -> 758 MiB`) and `p=10,000` `1.08 -> 68.3 s` (`371 -> 4,262 MiB`, cubic cost up to `p=32,767`); wide-band `p=33,000 bw=130` `6.36 -> 45.96 s` (`bw=125` `6.91 -> 44.55 s`); `p=10,000 rho=0.80` `0.447 -> 0.493 s`; `p=3,600` banded TP `13 -> 10` (matches dense `10/1` vs `v0.9.0` rank-64 `13/2`; FP `2 -> 1`); `60`-locus mismatched `0 -> 1` changed (`59/60` identical); open cliffs `20 -> 24`; `Gate 11` 200-seed OOS FIN cov `0.920 -> 0.908` (`SE 0.023`), pow `0.381 -> 0.378`, pAP `0.139 -> 0.138`; `Gate 6` `S2b` pAP `0.1684 -> 0.1683`; `indep_open` `fin_auprc` `0.0513 -> 0.0510`; `p=5,000` warm `0.985 -> 1.160 s` (cold `7.54 -> 5.89 s`); `+1.7 MiB` RSS on `p=3,000`/`5,000`; `blind_v3` wall `145.99 -> 148.07 s`.
+### Fixed
+- Fixed equicorrelation and 0.5 purity-boundary numerical instabilities that previously caused credible-set flips, and fixed missing-value and type handling when linking variants to genes.
+- Guarded `coloc_batch` against empty query inputs that previously produced inflated PP.H4 values, and eliminated large colocalization shifts under allele flips and outliers.
+- Fixed a tie-trimming `IndexError`, a `LinearOperator` positive-tie early-stop bug, and an early-exit bug in the native solver, and made native library loading and eigendecomposition caching thread-safe.
+
+### Known limitations
+- Wide-band sparse regions run about 7x slower than before; multi-signal sparse fine-mapping and some medium-sized warm runs are also slower, with slightly higher memory use on medium regions.
+- Exact dense crossover for full-rank `LinearOperator` inputs scales cubically in time and memory—exceeding 4 GiB on large regions—and raises `ValueError` on very large high-rank operators without `max_rank`.
+- Out-of-sample fine-mapping coverage dips slightly to 0.908 alongside minor power and precision-recall dips; some banded and white-noise regions also report fewer credible sets than before, matching dense behavior with fewer false sets.
+- Sparse fine-mapping still diverges from dense on some strongly indefinite banded LD regions, shows occasional dependence on stopping tolerances on near-singular LD, and loses recall with many false sets under heavy allele flips (like dense).
+- In sparse `coloc()` under strong signal, estimated sample overlap is attenuated to 0.27 compared with dense estimates, though colocalization calls remain unchanged.
 
 ## [0.9.0] - 2026-12-22
 
-### Added & Improved
-- **Stieltjes-derivative mismatch basis (`_spectral.py`, `_reference.py`, `apsidal_core.cpp`):** Replaced `λ / (1 + λ)` with the exact normalized Stieltjes derivative `4λ / (1 + λ)^2` (`max = 1.0` at `λ = 1`), lifting untouched `blind_v4..v7` OOS AUPRC **`0.2719 -> 0.2897` (`+1.77 pp`)**, 8-split `S2b_oos_fin` power **`0.3056 -> 0.3986` (`+9.31 pp`)**, 8-split `K = 12` recall **`0.7368 -> 0.7410`**, Gate 11 200-seed `S2b` power **`0.291 -> 0.381`** (`pAP 0.105 -> 0.139`, `medSz 15.5 -> 13.0`), inflated coloc nulls **`8 -> 3/500`** (`-93%` vs `v0.4.1`), matched 2-SNP coloc spikes **`35 -> 30/240`** (all 4 cells `134 -> 124/480`), and indefinite-LD EUR TP **`270 -> 273/300`** (`0/300` null).
-- **Exact 1-pass symmetric locked-noise marginalized LD-mismatch SER (`post_c0`, `_finemap.py`):** Adds rank-1 directional Wishart residual mismatch variance (omitting the isotropic `lam_k * b^T R b` term) `dd_{k,-l} = c_0 * lam_k^2 * sum_{m!=l} q_m (u_k^T b_m)^2` in one Jacobi pass for `L >= 2, c_0 > 0` and recomputes exact gated ELBO (`0` dense/`FactoredLD` bound exceedances), stabilizing cross-ancestry coverage by removing false credible sets (`13 -> 10` false sets on 4 dev splits, `+2.6 pp` `S3` coverage at `~1.1 pp` power cost: `77 -> 74/268`; overall 8-split `S3_xanc` power rises `0.1716 -> 0.2537` from the `4λ/(1+λ)^2` basis and `rho_off`).
-- **Posterior-weighted off-diagonal credible-set coherence `rho_off` (`_finemap.py`, `_multi.py`):** Upgraded Row `#2` (`min_purity = 0.5`) from worst-pair `min |r|` to exact permutation/sign-flip-invariant `rho_off = (w^T |R_CS| w - ||w||^2) / (1 - ||w||^2) >= 0.50` (`0.25/0.50` flat plateau), lifting real GWAS gold recall on **Open-17** (`13/17 -> 14/17`, `0.765 -> 0.824`, median CS `18 -> 16`, Spearman `0.511 -> 0.530`; `0.5x` z-scale `13/17 -> 14/17`, median CS `39 -> 19`) and **Internal-27** (`21/27 -> 22/27` via `CARD9`; `0.5x` z-scale `20/27 -> 21/27`) while holding `S6_multi_anc` (`0.978/0.978`) and `GLGC` (`11/15`).
-- **Low-rank `FactoredLD` cancellation elimination & branch-free `tau2 = 0` continuity (`_spectral.py`, `_finemap.py`, `apsidal_core.cpp`):** Two-pass exact orthogonal residual projection `r - U(U^T r)` eliminates low-rank `FactoredLD` near-span float64 cancellation (`|dELBO| 8.29e-02 -> 1.48e-09`, `0/220` exceedances `> 1e-6`, `max = 5.36e-8`), extending the strict gated ELBO lower bound to all dense and `FactoredLD` inputs; branch-free bilinear `(w_tau, w_res)` blending removes the `if t2_f > 0.0` branch step (`< 1e-3` smooth Lipschitz slope vs `0.1517` jump on `v0.8.0`) while preserving `0.0` scaled-projector cyclic invariance and `1t == 4t == 0.0`.
-- **Community PR #16 (`_link.py`, `tests/test_link_genes_nan_guards.py`):** Preserved missing-value/type guards and chunked `link_genes()` speedups merged on `main` (`3cf2e760`; 1.31x-1.44x on 21x GRN+chromatin benchmarks and 2.8x-5.7x on 50,000-row chromatin/DE tables; flat on no-optional-evidence inputs).
-- **Nulls, sparse parity, scaling & tests:** 8-split synthetic nulls hold at **`20/2,400`** (`S5c`: **`0/400`**), structureless **`0/69`**, 1-SNP coloc spikes **`0/380`**, sparse shuffles **`0/135`**, real 1000G sparse parity preserved (`p = 2,200` `4.70e-08`, `p = 3,300` `1.07e-07`, `0/10` CS diffs); frozen `eval/apsidal/` (`0.995x`), `p = 1,500` (`0.931x`, `3/3` faster) are faster (`p = 3,000` flat at `0.991x`, `1/3` faster); `pytest -W error` **`131/131` native / `130 passed, 1 skipped` pure-Python** (`4/4` new `test_v090_*` tests mutant-killed on `v0.8.0`). `20` open `CLIFF/HEURISTIC` rows (Row `#20` `4.0` basis factor opened) + `3` accepted declared priors (AST `2,742 -> 2,827` (`+68` `v0.9.0`, `+17` PR #16 `_link.py`)).
+### Added
+- Added a directional residual LD-mismatch variance adjustment for multi-effect fine-mapping with exact ELBO recomputation, removing false credible sets and stabilizing cross-ancestry coverage.
+- Added missing-value and type guards to `link_genes()`, along with chunked processing that runs up to 5.7x faster on large chromatin and DE tables.
 
-### Tradeoffs & Limitations (Disclosed Honestly)
-- Held-out `672` polygenic x LD-mismatch stress rises `51 -> 60/672` (while Gate 9 `poly_mis_600` improves `33 -> 32/600`); 8-split `S2b` coverage shifts `0.918 -> 0.900` (`+9.3 pp` power) and 8-split `S3_xanc` coverage shifts `0.857 -> 0.833` at `+8.2 pp` higher recall (`blind_v2 S2c` cov `0.882 -> 0.833`; `dev_odd` real GWAS recall `1.000 -> 0.900`, while `blind_even` rises `0.727 -> 0.818` and `blind_v2` rises `0.500 -> 0.667`).
-- On the frozen `eval/apsidal/` open pack, `disjoint_nref251_auprc` (`0.2677 -> 0.2294`) and `oos_amr_auprc` (`0.2106 -> 0.1858`, `Cov 1.000 -> 0.895`) trade AUPRC for `+13.3/+16.7 pp` power (`nref100` AUPRC rises `0.237 -> 0.277`, power `0.333 -> 0.533`, `fin` power `0.333 -> 0.467`, `real_gwas_gold_recall 0.765 -> 0.824`, `coloc_highld_oos_auroc 0.983 -> 0.987`).
-- `Suite 3 2_highld_oos` `h3_gt05` rises `8 -> 11/30` (AUROC `0.983 -> 0.987`), `3_overlap_oos` AUROC shifts `0.900 -> 0.891` (`h3_gt05 10 -> 10`); dense suites `v3..v7` `3x` wall averages `1.099x` (`1.056-1.161x`), `p = 542` `0.077 -> 0.086 s`, `p = 5,000` unpaired cold `7.06 -> 7.54 s`, and `FactoredLD p = 50,000` (`n = 250`: `0.95 -> 1.01 s`, `1.068x` `3/3`; `n = 2,504`: `12.32 -> 14.18 s`, `1.150x` `3/3`) from `post_c0` & two-pass orthogonal residual projection; Gate 7 `flip2` `0.972 -> 0.967` (`0` empty); Gate 8 joined Pair 7 converges on Phase-2 iter 81 (`+1` past `max_phase2 = 80`, `0.55 s`, zero oscillation); live end-to-end real-GWAS V2G Top-1 shifts `40 -> 37/45` (`TIMD4`, `CTLA4`, `PPP1R3B` rank 2; Top-3 stays `45/45`); `mixed_isolated_tag_fp_n100` `0 -> 1/40`; `arm_g` `G2` `blk1_join` `35 -> 32/47` (`lost 14 -> 18`, `G4 lost 3 -> 7`) (`blk2_null_fp = 0`); `S1b_k12` `blind_v2` AUPRC `0.637 -> 0.629` (`cov 0.942 -> 0.935`); truncated sparse LD with `s > 0` remains an ELBO approximation.
+### Changed
+- Replaced the LD-mismatch spectral basis with a normalized Stieltjes-derivative basis, lifting out-of-sample fine-mapping power, shrinking credible sets, and reducing false colocalization calls under inflated nulls.
+- Updated `min_purity` credible-set filtering from worst-pair minimum correlation to posterior-weighted off-diagonal coherence, improving real-GWAS recall and reducing credible-set sizes while preserving multi-ancestry performance.
 
-## [0.8.0] — 2026-12-21
+### Fixed
+- Eliminated floating-point cancellation in low-rank `FactoredLD` residual projections via two-pass orthogonal projection, enforcing a strict ELBO lower bound for both dense and `FactoredLD` inputs.
+- Removed a numerical discontinuity at the zero-variance boundary using smooth branch-free blending.
 
-Variational-bound and scaled-projector invariance release over `v0.7.0` (`0` new tuning knobs; `19` open `C3` cliffs — `+1` newly audited Row `#19` + `3` accepted declared priors; `H3`-clean development strictly on `dev_odd`, `blind_even`, `blind_v2`, `blind_v3`, and synthetic stress tests; `0` new blind runs beyond `v0.5.0`'s verified evaluation).
+### Known limitations
+- Out-of-sample and cross-ancestry credible-set coverage drops slightly (cross-ancestry down to 83.3%), and AUPRC is lower on disjoint-reference and some out-of-sample fine-mapping benchmarks in exchange for higher power.
+- False calls increase under combined polygenic and LD-mismatch stress (60/672), and isolated-tag false positives rise slightly (1/40).
+- High-LD out-of-sample colocalization produces more high-posterior H3 calls (11/30), while overlapping-signal colocalization AUROC dips slightly.
+- Dense fine-mapping and large `FactoredLD` runs are up to 1.15x slower due to the mismatch variance adjustment and two-pass orthogonal residual projection.
+- End-to-end real-GWAS variant-to-gene Top-1 accuracy drops to 37/45 (Top-3 unchanged), difficult joined loci can need an extra Phase-2 iteration, and truncated sparse LD remains an ELBO approximation when `s` is positive.
 
-### Added & Improved
-- **Exact gated-moment variational lower bound on dense & full-rank `FactoredLD` (`_finemap.py`):** Replaced ungated conditional residual energy inside `_compute_exact_elbo` with exact Bernoulli-gated first/second moments (`q_l * alpha_l * mu_l`, `q_l * alpha_l * mu2_l`) and exact weighted conditional + Bernoulli KL. Eliminates partial-activation ELBO exceedances on dense and full-rank `FactoredLD` inputs (`0/242` archived dense full-rank & rank-deficient checks; `I_4, z=(7,-7,0,0)` reported `-9.7244` [`+0.3510` above exact marginal `-10.0753`] -> **`-10.3102`** [`-0.2348` below exact marginal, matching the direct bound to machine precision]), lifts `Gate 11` 200-seed `S2b` (`pAP 0.1037 -> 0.1047`, `Pow 0.2882 -> 0.2907`, `Cov 0.9187 -> 0.9194`, `medSz 16.0 -> 15.5`), and lowers 8-split synthetic nulls **`21 -> 20/2,400`**.
-- **Smooth Fisher-orthogonal scaled-projector ridge fix (`_spectral.py`, `apsidal_core.cpp`, `double`-only):** Inside `_apply_identifiability_shrink` when `has_null=True`, weights collinear `(a_res, tau^2)` by canonical-null Fisher-orthogonal effective degrees of freedom `-expm1(-0.5 * w_pos * orth)`. Eliminates cyclic permutation flips on rank-deficient scaled-projector LD (`R^2 = c R`, `(q=5, h=1)` `max|dPIP|`: **`1.000 -> 0.0`**, `(q=3, h=2)`: **`0.0`**, 48-config projector perm `<= 2.22e-16`), approaches `1.0` near standard 500-variant 1000G loci (`w_res` median `0.50 / 0.76 / 0.89 / 0.98 / 1.00` at `p = 10 / 20 / 50 / 100 / 480`; `1t == 4t == 0.0`), and reduces discrete perturbation jumps from `26/30` to `8/30` random directions.
-- **Preserved exact real-LD sparse parity, faster suites & test hardening:** Keeps `v0.7.0`'s sparse solver intact (`max|dPIP| = 4.70e-08` at 4 joined 1000G loci `p = 2,200`, `0/6` CS diffs, `24/24` TP; **`1.07e-07` at 6 joined 1000G loci `p = 3,300`**, `0/4` CS diffs, `24/24` TP) and adds a permanent power-law multi-block sparse-vs-dense regression test (`test_v080_sparse_powerlaw_block_dense_parity`) plus real-1000G sparse metrics rows. Full 1,073-case `blind_v3..v7` suites run **`0.921x–1.043x`** vs `v0.7.0` (mean **`0.963x`**); paired `sparse_50k_bw10` (`13.38 -> 12.96 s`) and `factored_50k_n250` (`1.04 -> 0.99 s`) improve across all 3 paired runs; `p = 3,000` (`520.2 MiB`) and `p = 5,000` (`1001.5 MiB`) `VmHWM` hold steady. Tightened `test_v070_om_invariance` part 1 to `seed 9 +6` (mutant-killed on `v0.6.0`), fixed `coloc()` `n1`/`n2` docstring and `_spectral.py` Chebyshev comment (`<= 1.73e-8`), added `coloc.suite3_3_overlap_oos_h3_gt05` to the metrics schema, and upgraded `verify_numbers.py` to enforce README 2-SNP counts and zero backticked numbers (`119/119` native / `118+1` pure-Python `pytest -W error`, `3/4` new `test_v080_*` kill `v0.7.0`, `test_v080_sparse_powerlaw_block_dense_parity` kills the withdrawn R1 sparse candidate).
+## [0.8.0] - 2026-12-21
 
-### Honest Tradeoffs & Known Limitations vs `v0.7.0`
-- **Dense-signal `k = 25` recall (`C2b`) & `K = 12` recall:** On the 3-seed `C2b k=25` stress test, recall moves **`65 -> 53/75`** (all 12 dropped causals sit on the single `N = 2,000` sampled-LD locus; `k = 50` stays `100/150`). Across all 8 splits, mean `K = 12` recall moves `0.7396 -> 0.7368` (untouched `blind_v4..v7`: `0.7125 -> 0.7069`; `v2` split `S1b` coverage rises `0.9412 -> 0.9419` and untouched `blind_v4..v7` OOS AUPRC rises `0.2716 -> 0.2719`).
-- **10x redraw power, near-identity sweep, 2-SNP spikes & held-out 672:** `Gate 6` 10x redraw power moves slightly on `S1` (`0.7462 -> 0.7447`), `S3` (`0.1627 -> 0.1612`), and `S4` (`0.8552 -> 0.8522`). Near-identity `C2c` 2,592 sweep moves `2,295 -> 2289/2,592` (`0` FP); matched 2-SNP adjacent coloc spikes move **`34 -> 35/240`** (`30 -> 31` same-sign, `4 -> 4` opposite-sign; 1-SNP stays `0/380`); held-out `672` polygenic x mismatch moves `50 -> 51/672`.
-- **Low-rank recall, `tau2 = 0` step, Row `#19` & ELBO scope:** Fisher-orthogonal shrinkage reduces recall on low-rank LD with few distinct eigenvalues (480 clean-projector grid `271 -> 110/480`; 12-SNP rank-5 few-haplotype LD `135 -> 21/200`; `0.5x/1x/2x` sweep `10/21/56` of `200`, recorded as open Row `#19`), leaves discrete `R + eps*E` jumps in `8/30` directions (down from `26/30`), and introduces a small `tau2 = 0` branch step on 6–60-variant windows (usually a small PIP change, though it can change a credible set). The strict ELBO lower bound holds for dense and full-rank `FactoredLD`; low-rank `FactoredLD` near-span `z` can exceed the exact marginal through float64 cancellation, by an amount that grows with locus size and can pass 1 nat, and truncated sparse `s > 0` remains an approximation.
-- **Split & timing tradeoffs:** Additional small losses vs `v0.7.0`: `blind_v7` matched power `0.773 -> 0.750`, `blind_v6` `K = 12` AUPRC `0.664 -> 0.652`, 542-variant paired runtime `0.075 -> 0.084 s` (`1.132x`, slower 3/3 pairs), 3x interleaved open-tier suite `1.035x`, `sparse_10k` `1.08 -> 1.11 s` (0/3 faster), and unpaired single-run `p = 5,000` cold/warm `6.04 -> 7.06 s` / `0.70 -> 0.86 s` (`1001.5 MiB` VmHWM).
+### Changed
+- Improved fine-mapping accuracy and slightly tightened credible sets with fewer false positives on synthetic null loci, while reducing discrete jumps under small LD perturbations.
+- Improved runtime on large sparse and factored LD workloads while maintaining peak memory usage and dense-versus-sparse solver agreement on real 1000G LD regions.
 
-### Independent blind Note
-`v0.8.0` was not re-scored on blind suites (`0` new blind runs; preserving our remaining `gen_1` blind evaluation budget). `v0.5.0`'s verified sealed results stand (`Suite D` OOD AUPRC `0.5037 -> 0.6417` at `1.000` cov / `0.000` FDR; `Suite C` V2G `0.5009 -> 0.5226`, edging `abc_powerlaw_proxy 0.5152`; `Suite A` AUPRC `0.1538 -> 0.1676` with cov `0.914 -> 0.897` / pow `0.492 -> 0.469`; combined sealed real-GWAS recall `0.5263`).
+### Fixed
+- Fixed variational lower bound (ELBO) exceedances on dense and full-rank `FactoredLD` inputs using exact Bernoulli-gated moments, keeping reported ELBO values strictly below the exact marginal likelihood.
+- Fixed variant-order permutation flips on rank-deficient scaled-projector LD matrices via smooth Fisher-orthogonal shrinkage, eliminating permutation PIP differences while preserving standard behavior at typical 500-variant loci.
+- Fixed the `n1` and `n2` parameter documentation for `coloc()`.
 
-## [0.7.0] — 2026-12-21
+### Known limitations
+- Lower recall in dense multi-causal sampled-LD regions (12 fewer causal variants recovered), along with slight drops in multi-causal recall, AUPRC, near-identity recall, and power on some regions.
+- Shrinkage reduces recall on low-rank LD with few eigenvalues or haplotypes (21/200 on rank-deficient blocks), leaves occasional perturbation jumps, and introduces a small zero-variance step that can alter credible sets on small windows.
+- Slightly more false positives in adjacent two-variant colocalization (one additional same-sign spike) and in polygenic LD-mismatch regions (one additional false positive).
+- The strict ELBO lower bound holds only for dense and full-rank `FactoredLD`; low-rank `FactoredLD` can exceed the exact marginal by over 1 nat via floating-point cancellation, and truncated sparse LD remains an approximation.
+- Slower runtime on typical single-locus workloads (1.13x slower), smaller sparse workloads, and large dense single runs (both cold and warm).
 
-Major invariance, code-hygiene, and audit-hardening release over `v0.6.0` (`0` new tuning knobs; `-191` net dead lines deleted; `H3`-clean development strictly on `dev_odd`, `blind_even`, `blind_v2`, `blind_v3`, and synthetic stress tests; `0` new blind runs beyond `v0.5.0`'s verified evaluation; `18` honestly audited open `C3` cliffs = `7` prior + `9` newly confirmed by 41-constant sweeps + restored `iso_mask` + `_multi.py` `1e-6`, plus `3` accepted declared priors).
+## [0.7.0] - 2026-12-21
 
-### Added & Improved
-- **Continuous `O(m)`-invariant spectral noise & overlap estimation (`_spectral.py`, `_finemap.py`, `_coloc.py`, `apsidal_core.cpp`, `_native.py`):**
-  - *Sites 1–3:* Exact `O(m)`-time two-pass `$C^1$` Matérn-3/2 kernel pooling in `log(lam)` with canonical bandwidth `h = m^(-3/2)` (`apsidal_matern32_pool_f64` in C++20 `double`-only, `< 5e-16` parity), continuous Satterthwaite-Welch `nu_k`, exact `Gamma(nu_k/2, 2/nu_k)` median, 65-node Chebyshev Student-`t_3` scale, and exact `O(m)`-invariant `mom_t2` init.
-  - *Site 4:* Zero-bandwidth exact `O(m)`-invariant `$C^\infty$` ZCA-whitened SNP-space Kent-Tyler (1991) bivariate Student-`t_3` scatter M-estimator (evaluated matrix-free via `spec.U2`/`spec.U`, removing per-eigenvector van der Waerden scores).
-  - Eliminates repeated & near-machine-epsilon eigenvalue permutation sensitivity: `I_60 + 1e-11*E` coloc `7.32e-05 -> 4.44e-16`, equicorrelated `R = 0.4*11^T + 0.6*I` (`m = 59`) finemap **`1.000 -> 0.0`**, coloc **`0.832 -> 1.49e-19`**, null overlap rho **`0.052 -> 1.67e-16`**, with smooth continuity at exact/near-machine-epsilon degeneracy (discrete IBSS component-count steps can still occur at macroscopic perturbations such as `eps = 0.00367`, `dPIP = 0.056`).
-- **Whole-codebase cleanup & canonicalization (`-191` net dead lines, `-Wall -Wextra -Werror` `0` warnings):**
-  - Removed orphan C++20 `apsidal_spectral_grid_f64` / `spectral_grid_gauss`, dead `active_spectral_mask` / `pool_nullspace_energy` / `score_only` / `c_res` / `lam_scale` / `d_list` / `_is_matrix_free_ld` scaffolding, deduplicated `_dense_p_error` & `_single_variant_spectral_ld`, aligned logistic LR comment with `METHOD.md`, and eliminated the `s <= 2e-5` zero-mismatch snap, `_gauss_mle_ll` `1e-5` floor, and `1.05` LOO target (`-> 1.0`, lifting 8-split mean OOS AUPRC `0.2780 -> 0.2791` [from dev split `v3`; untouched `blind_v4..v7` are `0.27183 -> 0.27160`], `Gate 6` 10x `S2b/S2c` AUPRC/Pow/Cov & `S3` Pow `0.151 -> 0.163`, with `Arm G G2` holding `14/47` lost CSs).
-- **Five surgical bug fixes + non-saturating role-swap tie-breaking (`115/115` native / `114+1` pure-Python `pytest -W error`; `7/7` new `test_v070_*` mutant-killed):**
-  1. **Unit-invariant annotation EM stop (`_finemap.py:1943,1952`):** Scaling annotations by `1e5` drops `max|dPIP|` **`0.967 -> 2.72e-14`**.
-  2. **Explicit partial-input handling (`_finemap.py`, `_multi.py`):** Partial `annotations` emits `UserWarning` and keeps uniform priors on unannotated loci; mixed numeric/`None` `n_list` raises `ValueError`.
-  3. **Masked non-PSD `cross_ld = 0 -> 1e-6` continuity (`_multi.py`):** Uniform `lam_clean` + smooth `v_mle` denominator reduces `0.907 -> 0.0 -> 0.756` cliff to **`<= 3.8e-10`**.
-  4. **Repair `p = 499 -> 500` count-cliff elimination (`_finemap.py:456-477`):** Continuous tagging weights + prior pseudo-mass `w0 = 5.0` weighted median eliminates the `p = 499 -> 500` jump (**`0.0`**).
-  5. **Saturated `PP.H4 == 1.0` role-swap fix (`_coloc.py:608-625`):** Non-saturating log-odds `(lo_h4, lo_nn)` ranking + uniform averaging of exact ties cuts saturated & symmetric-tie role swap **`1.0 -> 0.0`**.
-- **Lower memory & faster large-locus runtime:** `p = 3,000` `VmHWM` **`544.2 -> 519.5 MiB` (`-25 MiB`)**, `p = 5,000` cold **`6.28 -> 6.04 s`**, warm **`0.77 -> 0.70 s`**, `VmHWM` **`1,025.9 -> 1,001.2 MiB` (`-25 MiB`)**; `eval_pack` 3x interleaved **`0.982x`**; `factored_50k_n2504` **`10.78 -> 10.17 s`**, `sparse_50k_bw10` **`12.29 -> 12.08 s`**, `sparse_10k` **`1.03 -> 0.98 s`**.
+### Changed
+- Replaced spectral noise and sample-overlap estimation with continuous, rotation-invariant methods, removing sensitivity to eigenvector ordering when LD matrices have repeated or near-equal eigenvalues.
+- Passing partial `annotations` now emits a `UserWarning` and keeps uniform priors on unannotated loci, while mixing numbers and `None` in `n_list` now raises a `ValueError`.
+- Reduced peak memory by about 25 MiB on large loci (3,000–5,000 variants) and sped up large dense, sparse, and factored-LD runs.
 
-### Honest Tradeoffs & Known Limitations vs `v0.6.0`
-- **Dense 1,073-case suite wall time:** Matérn-3/2 kernel pooling adds a small `2.5%–7.0%` overhead on dense `p ~ 500` 1,073-case suites (`v3..v7` `1.025x–1.070x`, while open-tier `eval_pack` is faster at `0.982x` and `p = 5,000` / `sparse_50k` / `factored_50k_n2504` runs are faster and lower-RAM (`FactoredLD n=250` averages `0.766 -> 0.893 s`, within base spread)).
-- **Honest open-cliff inventory (`7 -> 18`):** Sweeping all 41 static audit literals at `0.5x/2x` confirmed `9` pre-existing sensitive constants (`nu=3`, `s_min=2e-3`, `>1.4`, `pi_f/pi_o=0.002`, repair `0.5`, ref masks `(0.90,0.70)`, growth re-sweep, annot EM passes, V2G GRN/DE `clip 1.0`), plus restored `iso_mask`/`sum(cpl) >= 4` (Row `#17`) and `_multi.py:66` `1e-6 * a_col_max^2` (Row `#18`: unaffected up to `1,000:1`, but lowers tiny-ancestry causal capture `28->20/30` at `5,000:1` and `26->6/30` at `10,000:1`), added openly to `C3_CONSTANT_AUDIT.md`.
-- **Reported `elbo` under partial activation (pre-existing, queued for `v0.8.0`):** `_compute_exact_elbo` adds the Bernoulli activation correction on top of ungated conditional residual energy, so when multiple components are partially active (`0 < q_l < 1`) it is a variational objective approximation rather than a strict lower bound (e.g. `I_4, z=(7,7,0,0)` exceeds exact marginal by `+0.351` nats).
-- **Matched 2-SNP spikes & minor metric shifts:** Matched 2-SNP adjacent coloc spikes rise `31 -> 34/240` (`28->30` same-sign, `3->4` opposite-sign; OOS same-sign stays `98/120`, 1-SNP stays `0/380`). `Gate 6` 10x shows small drops on `S1` pow (`0.7470->0.7462`), `S1b` pow (`0.7106->0.7083`), `S4` pow (`0.8597->0.8552`), and `S3` AUPRC (`0.1163->0.1123`), and `blind_v5`/`v6` coverage drops of `0.010..0.031` (`v6` OOS `0.9350->0.9246`, `v5` corrupt `1.0000->0.9839`, `v6` Finnish `0.9200->0.8889`). Under a 12-SD shared outlier eigenmode at true `rho = 0`, ZCA Kent-Tyler `rho_overlap` shifts more than van der Waerden (`+0.42` vs `+0.02`, with `~1.17x` variance on nulls, `0.35` vs `0.31` nonzero rate; `H4`/`H3` calls essentially unchanged). `Suite 3 2_highld_oos` AUROC `0.9878 -> 0.9833` (identical `30/30` H4 at `0.5`, `8` H3 at `0.5`, `5` at `0.8`; `3_overlap_oos` rises `0.8989 -> 0.9000`); `C2a k12_z7` `0.967 -> 0.917` (`k12_z8` rises `0.967 -> 0.983`); `Gate 11` fresh 200-seed `S2b` `0.1079 -> 0.1037`; `coloc_batch` intentionally retains locus-level EM priors (forcing `n_pairs` dropped `S7b` H4 TPR `1.000 -> 0.933`).
+### Fixed
+- Fine-mapping with `annotations` is now invariant to rescaling annotation units, fixing a bug where scaling annotation values changed posterior inclusion probabilities.
+- Fixed a discontinuity in multi-ancestry fine-mapping when `cross_ld` approaches zero under non-positive-semidefinite LD masking.
+- Eliminated a jump in LD mismatch repair at 500 variants by using continuous tagging weights.
+- Fixed colocalization trait-order asymmetry when `PP.H4` saturates at 1 or ties occur, by ranking on non-saturating log-odds and averaging exact ties.
 
-### Independent blind Note
-`v0.7.0` was not re-scored on blind suites (`0` new blind runs; preserving our remaining `gen_1` blind evaluation budget). `v0.5.0`'s verified sealed results stand (`Suite D` OOD AUPRC `0.5037 -> 0.6417` at `1.000` cov / `0.000` FDR; `Suite C` V2G `0.5009 -> 0.5226`, edging `abc_powerlaw_proxy 0.5152`; `Suite A` AUPRC `0.1538 -> 0.1676` with cov `0.914 -> 0.897` / pow `0.492 -> 0.469`; combined sealed real-GWAS recall `0.5263`).
+### Known limitations
+- Spectral kernel pooling adds up to 7% runtime overhead on dense moderate-sized loci, and small-sample `FactoredLD` runs are slightly slower.
+- Fine-mapping power, AUPRC, high-LD colocalization AUROC, and credible-set coverage show small drops in some settings, with coverage up to 3.1 percentage points lower under mismatched, corrupted, or founder-population LD.
+- False colocalization spikes on adjacent two-variant signals rose slightly (34/240 cases), and minor-ancestry causal recall drops sharply in multi-ancestry fine-mapping when sample sizes differ by 5,000:1 or more.
+- Under extreme shared outlier signals with zero true overlap, the new sample-overlap estimator shifts more (+0.42) with slightly higher null variance, though colocalization calls remain essentially unchanged.
+- The reported `elbo` is a variational approximation rather than a strict lower bound when multiple components are partially active, and large LD perturbations can still trigger discrete component-count changes.
 
-## [0.6.0] — 2026-12-21
+## [0.6.0] - 2026-12-21
 
-Major speed, colocalization OOS-vs-outlier, and canonicalization release over `v0.5.0` (`0` new tuning knobs; open `C3` constant cliffs reduced **`9 -> 7`** (`2` closed, `1` narrowed) + `3` accepted declared priors; AST literals `2,233 -> 2,562`; `H3`-clean development strictly on `dev_odd`, `blind_even`, `blind_v2`, `blind_v3`, and synthetic stress tests; `0` new blind runs beyond `v0.5.0`'s verified evaluation).
+### Changed
+- Replaced Block-Krylov with deterministic Chebyshev-Filtered Subspace Iteration (with exact NumPy/SciPy fallback), speeding up large sparse LD runs 5x–6x (50,000 variants in 14.4 s vs 71.8 s) with tighter spectral residuals.
+- Accelerated dense LD fine-mapping 1.4x–1.5x and cut peak memory by up to 402 MiB at 5,000 variants, using non-mutating zero-copy `FactoredLD`, reused colocalization initialization, and slightly faster `link_genes`.
+- Updated colocalization outlier scoring with a closed-form exponential integral and leave-one-out neighbor energy, cutting inflated-overlap false positives by 43% and reaching 45/45 GWAS variant-to-gene Top-3 accuracy while keeping `finemap()` unchanged.
+- Replaced hard thresholds with a smooth nested likelihood-ratio hierarchy, improving near-identity LD signal detection without extra false positives, and switched `coloc_batch()` from clipping to log-space conjugate shrinkage.
+- Clarified in documentation that `n`, `n1`, and `n2` are echoed in diagnostics only, whereas `n_list` in `finemap_multi_ancestry` is used.
 
-### Added & Improved
-- **5x–6x faster large sparse LD & 1.4x–1.5x faster dense suites (`_spectral.py`, `_finemap.py`, `_coloc.py`, `apsidal_core.cpp`, `_native.py`):** Replaced depth-3 Block-Krylov with deterministic Chebyshev-Filtered Subspace Iteration (`apsidal_csr_cheb_step_f64` in C++20/OpenMP with exact NumPy/SciPy fallback), fused C++20 `apsidal_fit_spectral_is_f64`, `apsidal_ser_step_f64`, and `apsidal_validate_dense_ld_f64` (strictly `double`, `1t == 4t` bit-identical), cached `ubs` in `_run_ibss_fit`, zero-copy non-mutating `FactoredLD`, CPU `_want_cuda` short-circuit, and `coloc` `clean_init` reuse.
-  - **`sparse_50k_bw10` (3x paired 8-CPU):** **`71.80 -> 14.41 s` (`4.98x` faster)**, Ritz residual `4.50e-6 -> 3.52e-9` (`1,280x` tighter), `VmHWM` `881 -> 870 MiB`, `0/5` nulls, `0/3` shuffle flips (`3.33e-14`).
-  - **`sparse_10k_bw10_rho075` (3x paired 8-CPU):** **`7.24 -> 1.28 s` (`5.65x` faster)**; `rho=0.80`: `7.10 -> 1.19 s` (`5.95x`).
-  - **Dense 1,073-case suites (`v3..v7`, 3x interleaved 8-CPU):** **`0.685x–0.719x`** (`1.39x–1.46x` faster); open-tier `eval_pack` (3x interleaved): **`144.3 -> 126.4 s` (`0.876x`)**; `p = 3,000` `VmHWM` **`672.2 -> 544.2 MiB` (`-128 MiB`)**; `p = 5,000` cold `6.22 -> 6.28 s`, warm **`0.81 -> 0.77 s`**, `VmHWM` **`1,428 -> 1025.9 MiB` (`-402 MiB`)**; `link_genes` 21x paired faster (`44.8 -> 44.5 ms` matrix, `46.0 -> 45.2 ms` DF).
-- **Closed-form flat-SD Coloc OOS-vs-Outlier & Empty-Fit Rho (`_finemap.py`, `_coloc.py`):** Exact closed-form exponential integral `_llr_sigma_unif` (`scipy.special.exp1`) inside `_clean_for_coloc` (keeping single-locus `finemap()` corruption scoring bit-identical; Row `#3` nested-LR shrink acts continuously on full-rank LD) with strictly-leave-one-out neighbor sandwich `v1` plus step-0 unprojected `r_cur = r_v` in `_signal_energy`. Lifts **`dev_odd S7d_oos` `0.928 -> 1.000`** (`blind_v2 1.000`, `blind_even 0.970`), cuts **`C4b_oos_empty_rho` `0.423 -> 0.000`**, cuts inflated-overlap coloc nulls **`14 -> 8/500`** (`-43%` vs `v0.5.0`, `-82%` vs `v0.4.1`; `1000G 0/500`), lifts 45-locus real GWAS V2G Top-3 to **`45/45` (`1.000` on all 3 splits!)**, and preserves **`0/380` single-SNP spikes** (`0/190` matched + `0/190` OOS `n = 300`). Removed unused `_is_sparse_ld` import at `_coloc.py:19`.
-- **Open Constant Cliffs Reduced (`9 -> 7` open rows + `3` accepted declared priors: `2` closed, `1` narrowed):**
-  1. **Row `#3` NARROWED (`_spectral.py`, `apsidal_core.cpp`):** Smooth zero-constant nested LR hierarchy (`-expm1(-0.5 * LR)`): Gate 10 **`C2c 12/6 -> 12/12`**, 2,592-signal near-identity sweep **`725 -> 2298/2,592` (`0` FP)**, `C2a k12_z6` **`0.300 -> 0.417` (`+11.7 pp`)**, `C2a k12_z7` `0.950 -> 0.967`; `tol_null = 1e-5 * lam_max` (`_spectral.py:1582`) remains open Row `#7` for near-identity LD with a collinear pair `r >= 1 - 1e-5`.
-  2. **Row `#8` CLOSED (`_spectral.py`, `_finemap.py`, `_multi.py`, `_reference.py`):** Exact Weyl indefinite-LD floor `1.0 * max(0, -lam_min_raw)` replacing `4.0`: bit-identical on all PSD LD; real-1000G indefinite-LD null FPs cut **`2 -> 0/300`** (`tp 280 -> 281/300`).
-  3. **Row `#2` CLOSED (`_coloc.py`):** Replaced `[16, 1e4]` clip in `coloc_batch()` with exact log-space conjugate shrinkage (`1` pseudo-obs at `64.0`), slightly widening `S7e` EB shift (`0.060..0.635 -> 0.060..0.636`).
-- **Tests & Documentation (`tests/test_apsidal.py`, `README.md`, `METHOD.md`):** Added 6 new `test_v060_*` tests (`108/108` native / `107 passed, 1 skipped` pure-Python under `pytest -W error`); clarified `n`/`n1`/`n2` are echoed in diagnostics only (`n_list` in `finemap_multi_ancestry` is used) and documented internal fixed constants in `C3_CONSTANT_AUDIT.md`.
+### Fixed
+- Replaced the conservative indefinite-LD floor with the exact Weyl lower bound, eliminating false positives on real 1000 Genomes indefinite-LD nulls (0/300, down from 2/300) without changing positive-semidefinite LD results.
+- Eliminated empty-fit overlap correlation bias on out-of-sample LD and fixed variant-permutation sensitivity on exact identity LD matrices.
 
-### Honest Tradeoffs & Known Limitations vs `v0.5.0`
-- **2-SNP adjacent OOS same-sign spikes (`480` cases):** Overall false H4 improves on matched LD (`81 -> 31/240`) and OOS opposite-sign (`7 -> 1/120`), while OOS `n = 300` **same-sign** adjacent pairs at `r = 0.90` rise (`36 -> 98/120`) because mutual neighbor sandwich energy resembles a coherent 2-SNP OOS causal cluster. Single-SNP spikes remain **`0/380`** on the paired grid (note: a weak `|z| = 5` trait-1 spike landing directly on trait-2's causal SNP can trigger in both `v0.5.0` and `v0.6.0`, and fresh OOS `n = 300` adjacent 2-SNP fixtures can reach `60/60`).
-- **Coloc `Suite 3 3_overlap_oos` & genuine-overlap `rho_hat` MAE:** `Suite 3 3_overlap_oos` stays `0.899` (`29/30` H4; `coloc.abf 0.940`); on OOS `n = 80` 2-strong-signal genuine `rho = 0.5` overlap (`30` seeds), both `v0.5.0` and `v0.6.0` attenuate `rho_hat` to `0.0` (`mae_rho = 0.500`, `30/30` H4).
-- **Repeated / nearly repeated eigenvalue permutation sensitivity (pre-existing, tracked for `v0.7.0`):** On LD matrices with repeated or nearly repeated (near-machine-epsilon gap) eigenvalues (e.g. equicorrelated `R = 0.4 * 11^T + 0.6 * I`, mult `59`), non-Gaussian per-eigenvector statistics (`median(q/lam)`, `t_3`, van der Waerden rank correlation) depend on the arbitrary `O(m)` basis from `eigh` (`equicorr60_finemap_dpip = 1.0000`, `equicorr60_null_rho_diff = 0.0521`; exact `I_60` is fixed in `v0.6.0`, and distinct-eigenvalue 1000G permutation diff is `4.42e-14`).
-- **Minor single-metric shifts:** `p_iso2` `p_cpl = 100` `tag_fp` `20 -> 22/40` (`p_cpl = 600` unchanged `40/40`); `factored_50k_n2504` 3x Modal mean `13.13 -> 13.36 s` (within 3-run spread); `C2a k12_z8` `0.983 -> 0.967`.
+### Known limitations
+- Same-sign adjacent variant-pair spikes on out-of-sample LD raise false colocalization to 98/120 by mimicking a causal cluster, and a weak spike on the other trait's causal variant can also trigger false calls.
+- With small out-of-sample LD and two strong overlapping signals, estimated overlap correlation still attenuates to zero, and multi-signal out-of-sample colocalization remains below `coloc.abf` (0.899).
+- LD matrices with repeated or nearly repeated eigenvalues (such as equicorrelated LD) remain sensitive to variant permutation because non-Gaussian spectral statistics depend on arbitrary eigenvector bases (PIP differences up to 1.0).
+- Near-identity LD containing an almost collinear variant pair remains sensitive to the null-space tolerance, and minor single-metric regressions occur in tag false positives (22/40) and one detection score.
+- Cold runs on large dense LD and large `FactoredLD` matrices are slightly slower within run-to-run variance (13.36 s), and `coloc_batch()` empirical Bayes shifts widen marginally.
 
-### Independent blind Note
-`v0.6.0` was not re-scored on blind suites (`0` new blind runs; preserving our remaining `gen_1` blind evaluation budget). `v0.5.0`'s verified sealed results stand (`Suite D` OOD AUPRC `0.5037 -> 0.6417` at `1.000` cov / `0.000` FDR; `Suite C` V2G `0.5009 -> 0.5226`, edging `abc_powerlaw_proxy 0.5152`; `Suite A` AUPRC `0.1538 -> 0.1676` with cov `0.914 -> 0.897` / pow `0.492 -> 0.469`; combined sealed real-GWAS recall `0.5263` with `Suite C` `0.333 -> 0.417` and `Suite B` `0.857 -> 0.714`).
+## [0.5.0] - 2026-12-21
 
-## [0.5.0] — 2026-12-21
+### Changed
+- Single-locus `finemap()` now uses a debiased LD operator under LD mismatch (unchanged on matched LD and isolated variants) with continuous truncated-LD support, improving mismatch AUPRC and calibration while reducing polygenic false positives.
+- Colocalization now applies weighted residuals, continuous multiplicity scaling, spectral-aware overlap estimation, and background-variance shrinkage, cutting false positives under inflated sample overlap by 69% while retaining single-SNP spike and allele-flip protection.
+- `link_genes()` now uses exact total-probability gene posteriors, distance-scaled background weights, and order-independent summation, lifting real-GWAS top-1 gene accuracy from 37/45 to 40/45 and improving EPCrisprBenchmark K562 and Fulco2019 scores.
 
-Major modeling, colocalization, and V2G release over `v0.4.1` (`0` new tuning knobs; open `C3` constant cliffs reduced `11 -> 9` + `3` accepted declared priors; AST literals `2,141 -> 2,233`; no new blind gain claims beyond `v0.4.0` prior to independent blind evaluations).
+### Fixed
+- Removed the H3 truncation discontinuity at 2,048 variants and sparse numerical cancellation by using an exact addition-only tiled H3 calculation across dense, `FactoredLD`, and sparse LD.
+- Fixed eQTL double-counting and cross-credible-set bleeding in `link_genes()` by capping credible-set colocalization probability using gene-level `pp_h4`.
+- Removed hard nullspace thresholding in fine-mapping noise estimation and ELBO calculations, improving rank-deficient and multi-ancestry continuity and raising validated joint GLGC recovery from 10/15 to 11/15 (LPL recovered).
 
-### Added & Improved
-- **Debiased Stieltjes mean operator for mismatched LD (`_finemap.py`, `_spectral.py`, `_reference.py`):** Under LD mismatch (`s > 0`), single-locus `finemap()` uses `R_eff(theta) = R_clean + c_0 (I + R_clean)^{-1}` with `c_0 = a_0 / tr_tot` (`c_0 = 0` identically on matched LD `s = 0`; isolated variants unmodified; continuous `dl2 = lt^2 - lam_tail^2` truncated-LD extension eliminating the `c_0 = 0` ELBO jump to `6.04e-9` on rank-200 `p = 1,500` LD; `FactoredLD` parity `6.66e-16`; twin reference `2.22e-16`). Lifts mean OOS AUPRC on **8 of 8** disjoint splits (`0.232 -> 0.278`, `+19.7%`, incl. 4 strictly untouched splits `blind_v4..v7`), `10x` `dev_odd` redraw AUPRC across all 4 mismatch regimes (`S2a 0.248 -> 0.291`, `+17%`; `S2b 0.093 -> 0.141`, `+50%`; `S2c 0.347 -> 0.428`, `+23%`; `S3 0.059 -> 0.114`, `+91%` with coverage `0.774 -> 0.886`), fresh 200-seed `S2b` (`pAP 0.061 -> 0.108`, `medSz 22.5 -> 15.5`), open `nref100` (`0.167 -> 0.237`), `nref251` (`0.227 -> 0.268`, `Cov 1.000`), `fin` (`0.033 -> 0.051`), `2_oos_amr` (`0.147 -> 0.210`, `Cov 1.000`, `Pow 0.367 -> 0.400`), `C2b k=25` (`51/75 -> 65/75`), `Arm G2` (`16 -> 14/47`), `pD` (`53 -> 57/60` TP, `4 -> 1/60` FP), and `iso_cal` ECE (`0.130 -> 0.117`), while cutting `polygenic x mismatch` false positives (`Gate 1: 29 -> 25/500`, `Gate 9: 40 -> 33/600`, held-out `672: 63 -> 50/672`).
-- **Colocalization upgrades & elimination of `p = 2,048` cliff (`_coloc.py` — closes `KEPT_CLIFFS` row `#11`):** (1) `q_l`-weighted residuals and continuous multiplicity `n_eff = max(1, sum q_1) * max(1, sum q_2)`; (2) spectral-aware `s2_p` in `_estimate_rho_overlap`; (3) detrended 1-SER positive-part James-Stein shrinkage on background variance `s2_bg`; (4) unified addition-only exact tiled `H3` with `< 1 ULP` AM-GM early stop shared by dense, `FactoredLD`, and sparse LD operators (zero log-sum-exp subtraction; removes both the `p = 2,048` / `k_top = 512` truncation and sparse cancellation; sparse banded `p = 2,048 -> 2,049` jump `8.78e-8`). Full Bayesian flip- and outlier-repair (`z_eff`) is retained so shared single-SNP spikes stay **`0/190`** across `|z| = 5..20` (same/opposite sign, null & `H3`, and trait-1-on-trait-2-causal). Cuts inflated-overlap coloc null FPs **`45/500 -> 14/500` (`-69%`)** (`NullOv` 1000G `0/500`, `both_orders 0/100`, `3-vs-3 0/40`, `C4a 9/9`, `Suite 3 1_highld_matched 0.944 -> 0.946`).
-- **Exact V2G probability law & `w0` background (`_link.py`):** Replaced independent-Bernoulli `1 - prod(1 - pip)` with exact law of total probability `(p_g_given_j @ pip) / max(1, sum(pip))`; fixed eQTL double-counting and cross-CS bleeding with exact CS-level `cs_pp = min(pp_h4, fsum(var_pp[cs]))`; set `w_0 = mean(exp(decay * log_dist))` (reusing `decay = 0.75` as outer tempering exponent) with sorted gene-axis sums (`0.0` gene-order diff). Lifts 45-locus real GWAS V2G Top-1 **`37/45 -> 40/45` (`0.889`; `dev_odd 0.929`, `blind_even 0.800 -> 0.933`, `blind_v2 0.750 -> 0.813`)**, V2G Top-3 **`44/45 -> 44/45` (`0.978`)**, and open `EPCrisprBenchmark K562` (`dist_only 0.405 -> 0.435`, `with_chromatin 0.510 -> 0.519`, `all_genes_chromatin 0.450 -> 0.468`, `activity_only 0.486 -> 0.510`, `Fulco2019 0.456 -> 0.472`).
-- **Complete `tol_q` elimination (`_finemap.py`, `_spectral.py`, `_reference.py` — closes `KEPT_CLIFFS` row `#9`):** Ported unconditional `ker(R)` nullspace pooling into `_estimate_noise_params`, removed the `tol_q` `elbo` active-mode mask, deleted the stale `1e-10` null-energy gate in `_reference.py` (`0` non-comment `tol_q` hits anywhere in `src/apsidal/`), and removed two dead-code branches (`0.6` Newton init floor, unreachable `lbfs is None`). Multi-ancestry `tol_q` boundary `max |dPIP| = 0.0`; single-locus `elbo` step `5.10e-7`; `GLGC` 15 validated joint recovery rises **`10/15 -> 11/15`** (`LPL` recovered).
-- **Tests (`tests/test_apsidal.py`):** Added mutant-verified regression tests covering `coloc` spike guard (`0/70`), sparse `H3` cancellation (3 cases), rank-deficient `q_null = 0` twin-reference parity, truncated-LD `s = 0` vs `1e-12` continuity, `p = 2,048 -> 2,049`, `tol_q` multi-ancestry continuity, `link_genes` order/zero/coverage, and `FactoredLD` parity and coloc background-variance inflation calibration (`s2_bg` inflation discounting & strong-signal preservation) (**`102/102` native / `101 passed, 1 skipped` pure-Python** under `pytest -W error`).
+### Known limitations
+- Colocalization background-variance shrinkage reduces power under strongly inflated noise (down to 5/24 on moderate signals) and slightly lowers accuracy on overlapping out-of-sample traits.
+- Fine-mapping has lower recall and power on some small-reference, European GLGC, and real-GWAS loci (13/17 recalled), wider credible sets in one small-reference dataset, and slight coverage (including corrupted inputs), calibration, and multi-ancestry AUPRC dips.
+- Slightly more false positives occur on some untagged-variant, isolated-tag, and synthetic white-noise cases, and sparse versus dense LD can diverge on large banded white-noise matrices (up to 0.728 PIP difference).
+- `link_genes()` slightly lowers AUPRC and gold-gene posteriors on some benchmarks; with `eqtl_coloc`, posteriors vary with `coverage` (up to 0.055), and the `pp_h4` fallback can flip top genes when credible sets emerge.
+- Overall runtime takes up to 1.068x as long (including slightly slower `link_genes()` from sorted sums), and these gains have not yet been confirmed on independent unseen datasets.
 
-### Honest Tradeoffs vs `v0.4.1` (Complete List)
-- **Coloc power under noise inflation (`H1` `s2_bg` trade):** Detrended James-Stein `s2_bg` leaves uninflated loci (`inflation = 1.0`) unchanged (`22/24` shared `z=5`, `24/24` `z=7` and `H3`) while discounting inflated background noise (`inflation = 1.5`: `19->17/24` true LD, `19->18/24` ref 300; `inflation = 2.5`: `13->5/24` shared `z=5` [effective `|z|=3.16`], `23->21/24` `z=7`, `23->11/24` `H3`, `Null H4+H3 1->0` true LD / `2->0` ref 300), buying the `45/500 -> 14/500` inflated-overlap null gain.
-- **Coloc OOS overlap & `S7d`:** Retaining full outlier repair (`0/190` on spikes) leaves `Suite 3 3_overlap_oos` at `0.899` (vs `0.901` in `v0.4.1`, `0.940` `coloc.abf`), `dev_odd S7d` at `0.928` (vs `0.930`), and `blind_even S7d` at `0.970` (vs `0.973`); `blind_v2 S7d` stays `1.000`.
-- **OOS, cross-ancestry, corrupted & multi-ancestry shifts:** Mean OOS coverage moves down on 5 of 8 splits (`blind_v2 0.975 -> 0.942`, `blind_v7 0.915 -> 0.895`; `blind_v2 S2c 0.971 -> 0.882`; `10x` `S2a 0.954 -> 0.940`, `S2c 0.960 -> 0.945`). Corrupted-input coverage moves slightly down on 4 splits (`blind_v2 0.983 -> 0.966`, `10x S4 0.963 -> 0.952`). Multi-ancestry `S6` AUPRC moves slightly down on 7 of 8 splits (`~0.001` at identical `0.978` coverage/power). Pooled `S3` covered hits rise `76/89 -> 92/109` (`0.854 -> 0.844`; `blind_v5 0.867 -> 0.563`, while `10x` `dev_odd S3` rises `0.774 -> 0.886`).
-- **Single-run power, real-GWAS `1.0x` recall & GLGC EUR:** Open `nref251` power shifts `0.733 -> 0.533` (`-3/15` causals; AUPRC `0.227 -> 0.268`, cov `1.000`, loci-with-CS `10 -> 7/10`, PIP ECE `0.0006 -> 0.0009`, med CS size `28.5 -> 33.0`), `fin` `0.400 -> 0.333` (AUPRC `0.033 -> 0.051`). Open real-GWAS `1.0x` gold recall moves `15/17 -> 13/17` (loci-with-CS `16/17 -> 14/17`, `top1 4 -> 4`, `medSz 19.5 -> 18.0`, Spearman `0.525 -> 0.511`; `mean_gold_pip` rises `0.150 -> 0.184`, `+23%`) and internal 45-locus gold recall moves `22/27 -> 21/27` (`blind_even 0.818 -> 0.727`; `mean_gold_pip 0.373 -> 0.397`). On attenuated-`z` open-17 proxies, `v0.5.0` beats `v0.4.1` on both recall (`sqrt(0.5): 14 vs 13`, `sqrt(0.25): 13 vs 12`) and `mean_gold_pip` (`0.198 vs 0.143`, `0.193 vs 0.135`). `GLGC` EUR-alone validated CS count moves `14 -> 13/15` (joint rises `10 -> 11/15`).
-- **Extra untagged null/stress rows & sparse white-noise synthetic FPs:** `C3b` mono drifted tag FP `37 -> 38/40`; `pD` isolated tag CS `12 -> 13/60`; `Gate 9 t3_mis_200` `6 -> 7/200`; `Arm G3` lost `3 -> 4/47`; `Gate 7` 10x 2%-flip `0.981 -> 0.971` cov / `0.932 -> 0.927` pow; `C4b_oos_empty_rho` empty-fit count drops `3 -> 0` (1-sig) and `9 -> 1` (2-sig, single pair `mean2 = 0.423`). On white-noise synthetic sparse-vs-dense (`s = 1`, `c_0 > 0`), both sparse and dense agree (`0.0` `max_dpip`), while white-noise FPs shift `0 -> 2` (`p = 2,600` banded) and `1 -> 3` (`p = 2,600` identical 130x), and `p = 3,600` banded `max_dpip = 0.728`. `C2c` remains `12/6` (identical to `v0.4.1`; R1 draft `1e-8` guard deleted).
-- **V2G (`OT L2G`, coverage & CS emergence) & runtime:** `w_0 = mean(exp(decay * log_dist))` trades `OT L2G pooled_auprc 0.730 -> 0.720` (`mean_gold_post 0.430 -> 0.394`, Top-1 unchanged `304/436`), and `CAD` 4-locus `mean_gold_post` moves `0.348 -> 0.339` (`Top-1 2/4 -> 3/4`). With `snp_pp_h4`-based `eqtl_coloc`, `link_genes()` posteriors depend on requested `coverage` (`0.055` max diff on synthetic AR(1) fixture at `0.50` vs `0.95`; `0.0` without `eqtl_coloc`) and the fallback to gene-level `pp_h4` when no CS exists can flip the top gene when a CS first emerges. Full `v3..v7` 3x paired suite wall runs `1.040x–1.068x` vs `v0.4.1` (`indep_open 1.007x`); `link_genes()` 21x medians add `~1–2 ms` from sorted gene-axis sums (`40.43 -> 42.64 ms` matrix, `41.00 -> 42.18 ms` DF).
+## [0.4.1] - 2026-12-21
 
-### Independent Unseen-Data Note
-No new blind gain claims are made for `v0.5.0` prior to independent blind evaluations. The verified `v0.4.0` blind caveat stands until updated: confirmed gains on blind suites (vs `v0.2.2`) are on LD-mismatch fine-mapping (AUPRC and power, zero null false calls) and V2G posterior accuracy, while the `v0.4.0` open-tier real-GWAS gold-recall jump (`12/17` to `15/17`) did not generalize to sealed real-GWAS loci (`0.579` to `0.526`, driven by `0.417` to `0.333` on complex traits while quantitative traits stayed `0.857`).
+### Changed
+- Replaced the discrete active-component penalty in the exact fine-mapping ELBO with a smooth version, lifting 12-causal recall (0.715 to 0.731), out-of-sample power, and colocalization AUROC (0.970 to 1.000).
+- Attenuated local leave-one-out outlier repair targets to curb over-extrapolation, eliminating residual cross-ancestry false positives and lifting cross-ancestry coverage from 79.3% to 85.4%.
 
-## [0.4.1] — 2026-12-21
+### Fixed
+- Variant-to-gene linking now skips non-finite (NaN/inf), missing (`pd.NA`/`None`), and empty credible-set entries, rejects malformed string weights, matches chromosomes case-insensitively, and runs 38.8% faster for DataFrames and 4.7% faster for matrices.
+- Posterior inclusion probabilities (`pip`) are now strictly invariant to the requested credible-set `coverage`, eliminating drift of up to 0.085 at low `coverage` settings.
+- Added exact multivariate Student-t scaling for pooled low-rank spectral modes, removing the thin-spectrum LD variance bias seen in v0.4.0 while leaving dense modes unchanged.
+- Single-locus `finemap()` now always pools rank-deficient LD nullspace modes during noise estimation, removing a variance discontinuity and keeping ELBO values calibrated on rank-deficient blocks.
+- Restricted simultaneous tie damping during outlier detection to opposing updates so concordant flipped LD twins are not over-damped, improving power (0.918 to 0.932) and coverage (0.971 to 0.981) under 2% allele flips.
 
-Bug-fix and canonicalization patch over `v0.4.0` (`0` new APIs, `0` new tuning knobs; `0` blind evaluations slots spent — not re-scored on the blind). Includes merged PR #11 (`kvnloo`).
-
-### Fixed & Canonicalized
-- **V2G linking guards & speedup (`_link.py`, PR #11):** Non-finite matrix GRN entries (`NaN`/`inf`) and nullable `pd.NA`/`None` DataFrame weights are skipped cleanly while malformed string weights fail closed; chromosome labels match case-insensitively with `str`-keyed caching; empty credible-set entries are skipped. Vectorized `pd.to_numeric` + in-place `np.abs` masking speeds up DataFrame GRN linking by 38.8% (42.19 to 25.82 ms, 21x paired) and matrix GRN linking by 4.7% (27.17 to 25.89 ms).
-- **Local LOO extrapolation attenuation (`_finemap.py`):** Outlier repair targets now use `pred[j] / max(1.0, ||w_j||_2^2)` via exact matrix-free `spec.precision_diag`, reducing 8-split cross-ancestry `S5c` false positives from `1/400` to `0/400` (eliminating the residual `blind_even` locus 27 singleton) and lifting pooled 8-split cross-ancestry coverage from `73/92 (0.793)` to `76/89 (0.854)` (note: on 10x `dev_odd` redraws, `S3` coverage is `0.789 -> 0.774`).
-- **Smooth exact marginal spike-and-slab ELBO (`_finemap.py`):** Replaced the discrete `-n_act * log_prior_odds` integer count penalty in `_compute_exact_elbo` with `softplus(lbf_l - log_prior_odds) - softplus(-log_prior_odds) - lbf_l` (`0` at `lbf -> 0`, converging to `-log_prior_odds` for strong components), lifting `K = 12` recall on 7/8 splits (mean `0.715` to `0.731`), OOS power on 7/8 splits (mean `0.540` to `0.548`), `C2a_k12_z6` from `0.050` to `0.300`, `v2` OOS coloc AUROC from `0.970` to `1.000`, and open-tier `nref251` (`0.667` to `0.733`), `nref100` (`0.267` to `0.333`), Finnish (`0.400` to `0.533`), and `p = 1,400` (`0.733` to `0.756`).
-- **Multivariate Student-`t` (`nu = 3m`) for pooled modes (`_spectral.py`):** Added exact Gaussian-consistent `_student_t3_mult_scale(m)` via shifted log-Gamma quadrature (`193` nodes) and Newton iteration (`< 8e-15` residual, `0.00000` jump at `m = 999 -> 1000`), removing the `v0.4.0` Phase-1 thin-spectrum variance bias (`p = 1,000` `r32: 1.354 -> 1.000`, `r64: 1.239 -> 1.025`; paired-block `p = 600` `k = 599` `s2 = 1.341` matches dense `1.341` exactly). Dense `m = 1` modes are unchanged.
-- **Unconditional nullspace pooling in `_estimate_noise_4` (`_finemap.py`):** Always includes explicit and implicit `ker(R)` modes when `n_null_tot > 0` (`max(0.0, q0_val)`) and drops the `has_null`-gated `max(s, 1e-5)` floor, cutting the rank-deficient `tol_q` discontinuity 600x (`max |dsigma2| 0.58610 -> 0.00098`) and eliminating the `tol_q` step in single-locus `finemap()` (jump `<= 3e-14`), and guarding the `s <= 2e-5` snap so null blocks with `q0_val > 0` keep calibrated `elbo`. Row `#9` (`tol_q`) remains **open** because `_estimate_noise_params` is still the primary estimator for `finemap_multi_ancestry` and z-cleaning, and pre-existing `_coloc.py:304` (`k_top = 2048 -> 512`, `PP.H4` jump at `p = 2,049`) is newly tracked as row `#11` (`11` open rows total + `3` accepted declared priors).
-- **Strict `pip` invariance to requested `coverage` (`_finemap.py`):** Fixed the internal drop-and-refit loop to extract credible sets at fixed `0.95` instead of caller `coverage` (previously causing up to `0.085` `|dPIP|` drift at `coverage = 0.50` on `K = 12` loci; now `0.000e+00` across all 4 splits).
-- **Opposing-only simultaneous tie damping (`_finemap.py`):** Restricted tie damping in `_corruption_estep` to opposing updates (`R_{jk} d_j d_k < 0`, summed via `math.fsum` for exact permutation and allele-flip invariance) so concordant flipped LD twins are not halved. Across 150 matched 2%-flip loci (10x redraws), coverage rises from `0.971` to `0.981` and power from `0.918` to `0.932`.
-- **Cgroupv1 `ResourceWarning` fix (`_spectral.py`):** Wrapped `/sys/fs/cgroup/memory/*` reads in `with open(...)` context managers so `pytest -W error` passes cleanly (`91/91` native, `90 passed, 1 skipped` pure-Python) on Python 3.11 cgroupv1 containers.
-- **New tests (`tests/test_apsidal.py`, `tests/test_link_genes_nan_guards.py`):** Added 13 tests covering PR #11 guards, true coupled `n_cpl = 2,828 / 2,829` size-switch, `p = 4,000` 200x identical crossover, spike-and-slab ELBO continuity, multivariate Student-`t` scale accuracy, rank-deficient nullspace continuity, `FactoredLD` LOO parity, `coverage` invariance, concordant/opposing twin-flip damping, and rounded rank-deficient `elbo` preservation.
-
-### Honest Tradeoffs vs `v0.4.0`
-- Removing the discrete `-n_act * log_prior_odds` penalty on marginal dead components moves open-tier `stress_4_polygenic_inflated` from `6/50` to `7/50`, 600-locus `polygenic x mismatch` stress from `33/600` to `40/600`, and `blind_v5` synthetic nulls from `1/300` to `2/300` (while `blind_even` drops `2/300` to `1/300`; total across 2,400 synthetic nulls is unchanged at `21/2,400`).
-- Open-tier `oos_amr` shifts `0.433 -> 0.367` power (`0.813 -> 0.786` coverage, `-2` causals), open-tier real-GWAS `gold_top1` moves `6 -> 5` of 17 (same `15/17` gold-in-CS recall, median CS size `22.0 -> 19.5`), and 1% allele-flip AUPRC shifts `0.362 -> 0.349` (identical `12/15` recalled causals and `12/14` covered CSs; `10x` 2%-flip improves `0.918 -> 0.932` power and `0.971 -> 0.981` coverage).
-- `dev_odd` matched AUPRC moves `0.509 -> 0.491` (the other 7 of 8 splits rise); pooled `v3..v7` `K = 12` coverage moves `0.912 (632/693) -> 0.908 (639/704)` while mean `K = 12` recall rises `0.715 -> 0.731`.
-- `C2b_k25_z10` moves `52/75 -> 51/75` (`C2b_k50_z10` unchanged `100/150`). `HNF1A` joint multi-ancestry PIP moves `0.856 -> 0.810` (`GLGC` overall: `6` gain / `2` lose `> 0.05` PIP vs `5 / 2` in `v0.4.0`).
-
-### Independent Unseen-Data Note
-`v0.4.1` is a bug-fix and canonicalization patch over `v0.4.0` and was not re-scored on the blind evaluations suites (`0` blind runs spent). The verified `v0.4.0` blind caveat stands unchanged: confirmed gains on the blind evaluations suites (relative to `v0.2.2`) are on LD-mismatch fine-mapping (AUPRC and power, with zero false calls on nulls) and variant-to-gene linking posterior accuracy, while the open-tier real-GWAS gold-variant recall increase (`12/17` to `15/17`) did not generalize to the sealed real-GWAS loci (combined gold recall `0.579` to `0.526`, driven by `0.417` to `0.333` on complex traits while quantitative traits stayed at `0.857`).
+### Known limitations
+- Removing the discrete ELBO penalty raises false calls under combined polygenic inflation and LD mismatch (40 of 600 loci) and slightly under polygenic inflation alone, though overall null false calls are unchanged.
+- Small accuracy dips occur in a few settings: 1% allele-flip AUPRC (0.349), real-GWAS top-ranked gold accuracy (5 of 17, unchanged credible-set recall), and joint multi-ancestry PIP at HNF1A (0.810).
+- Minor coverage, power, and AUPRC dips also occur on some out-of-sample regions, 12-causal coverage (0.908, despite higher recall), and some matched-LD evaluations and redraws.
+- This patch was not re-evaluated on unseen datasets; the v0.4.0 caveat remains that real-GWAS gold-variant recall gains did not generalize to unseen complex-trait loci (0.333 recall, while quantitative traits were unaffected).
+- Noise estimation in `finemap_multi_ancestry` and z-score cleaning still lacks the unconditional rank-deficient nullspace fix, and colocalization can still show a PP.H4 jump on large regions.
 
 ## [0.4.0] - 2026-12-20
 
-Major accuracy, calibration, runtime, and canonicalization release off `v0.3.1` (`2dda5eeb`; `src/` `6 files changed, 1077 insertions(+), 242 deletions(-)` vs `v0.3.1`; `_multi.py` byte-identical to `v0.3.1`; typed AST `1,617 -> 2,101`, `+484`; `0` RNG calls; `78/78` native / `77 passed, 1 skipped` pure-Python pytest with `-W error::RuntimeWarning`). **Open constant-cliff rows remaining: `10`** (down from `13` in `v0.3.1` and `12` in `v0.3.0`, plus `3` accepted declared priors exposed on `coloc()`).
+### Added
+- Exposed single-locus prior arguments (`p1_per_snp`, `p12_frac`, `v_alt1`, `v_alt2`) on `coloc()` for configuring colocalization priors.
+- Added `sparse_ritz_residual`, `sparse_rank_stop_reason`, and `sparse_rank_memory_capped` entries to `diagnostics` for sparse and linear-operator runs.
 
-### Key Changes
-- **Smooth mismatch-coupled Stieltjes resolvent & Gaussian-consistent Student-t_3 MLE (`_spectral.py`, `_finemap.py`):** Continuous 4-component spectral covariance `d_k = a0 + a1 * (lam_k + gamma * lam_k / (1 + lam_k)) + tau2 * lam_k^2` with Hill-2 mismatch coupling `gamma = u * c(p_tot * a0)` (`c(x) = x^2 / (1 + x^2)`, vanishing with zero gradient at `a0 = 0` on matched LD), 16-digit Student-t_3 root `0.6296619811716412`, 2-start active-set damped Newton (exact observed Hessian + SPD Fisher fallback, sparse MM + method-of-moments polygenic start `mom_t2`), zero-constant logistic likelihood-ratio weight `q_tau = sigmoid(2 * dLL)` on Phase-2 `tau2`, and Phase-1 nuisance `tau2 * lam^2` ramp separation (tightening `tol_q` to `1e-10 * max(1, q_mean)`, kept open in `C3_CONSTANT_AUDIT.md`).
-- **State 4 local LD-mismatch in corruption repair (`_finemap.py`):** Adds an exact matrix-free leave-one-out leverage state (`v_tot = (P^2)_jj / P_jj^2`, `pi_m = min(0.5, max(pi_o, s_est))` reusing `pi_o = 0.002`) resolving the `v0.3.1` cross-ancestry null outlier promotion: across all 8 splits (`400` `S5c` nulls), false CSs drop **`5/400 -> 1/400`** (`0/300` across `dev_odd + blind_v3..v7`; `1/50` residual on `blind_even[27]`, matching `v0.3.1`'s `1/50` on that locus; `ko: 387 -> 4` across the 6 audited splits).
-- **Adaptive measured-RAM sparse/operator rank (`_spectral.py`, `_finemap.py`):** Replaces fixed `max_rank = 64` with adaptive doubling from `64` up to `0.25` of measured available RAM (`64` and `1.05` flatness remain tracked as open row `#10` in `C3_CONSTANT_AUDIT.md`). Skips all truncation whenever full dense `eigh` is already computed (`n_cpl <= 2,828` or dense crossover), and excludes single tie groups from `flat_spectrum` (`p = 2,600` 130x identical & banded `8/8` `0.0` vs dense; `p = 5,200` 260x identical `2/2` `0.0` vs dense). Exposes `diagnostics["sparse_ritz_residual"]`, `diagnostics["sparse_rank_stop_reason"]`, and `diagnostics["sparse_rank_memory_capped"]` on sparse/operator calls. Paired same-container timings: `p = 10,000` `5.59 s` (`rho=0.75`, vs `6.07 s` in `v0.3.1`), `p = 50,000` `58.32 s` (`853.5 MiB` `VmHWM`, `flat_spectrum k = 64`, `ritz_res = 4.50e-6`, vs `60.33 s` / `851.6 MiB` in `v0.3.1`).
-- **Unbounded active-CS refinement & runtime dispatch (`_finemap.py`):** Removes the arbitrary `css_cur[:4]` slice cap (`for cs in css_cur:`), routes `backend="auto"` C++20/OpenMP SER grid only when `n_threads >= 4` and `p >= 4,096` (SIMD NumPy otherwise, `0.00e+00` boundary parity), and uses direct 1x1–4x4 Cholesky in noise MLE.
-- **Scale-invariant empirical-Bayes colocalization (`_coloc.py`):** Replaces `min_modes = 10` with smooth Fisher-z James-Stein shrinkage (`df = sw - 3`), exposes 3 validated declared single-locus priors (`p1_per_snp=1e-4`, `p12_frac=0.05`, `v_alt1=v_alt2=64.0`), and uses scale-invariant LD-fidelity weighting.
-- **Smooth Bayes-log-odds V2G (`_link.py`):** Eliminates `gene_len` `1,000 bp` floor (smooth geometric-mean TSS + body decay) and 5 of 7 empirical V2G channel weights (exact `-log1p(-p)` / `log1p`).
+### Changed
+- Updated fine-mapping with a smooth LD-mismatch spectral model, Student-t noise estimation, and uncapped credible-set refinement, improving out-of-sample power, multi-signal recall, and real-GWAS recovery while lowering null false positives.
+- Replaced the fixed sparse rank limit with adaptive memory-aware scaling (up to a quarter of available RAM), skipped truncation when dense decomposition runs, and limited `backend="auto"` native multithreading to larger regions.
+- Updated `coloc()` with smooth empirical-Bayes shrinkage and scale-invariant LD weighting, and updated variant-to-gene scoring to remove the minimum gene-length floor and use log-odds channel weights.
 
-### Verified Benchmark Summary (`v0.3.1 -> v0.4.0`) & Honest Tradeoffs
-- **8-split suite (8,584 cases):** OOS power up on **8/8 splits** (`+4.1` to `+16.3 pp`, mean `+7.7 pp`); pooled synthetic nulls **`28/2,400 -> 21/2,400`** (`0/8` splits higher than `v0.3.1`); 8-split mean `K = 12` recall `0.688 -> 0.715`; dense ceilings `C2b_k25 42/75 -> 52/75`, `C2b_k50 0/150 -> 100/150` (`cov 1.0`).
-- **Independent open pack (`eval/apsidal --mode full`, 3x interleaved idle-locked):** **`0.947x`** (`65.33 s -> 61.87 s`); `1_large_matched_p1400` AUPRC `0.240 -> 0.279` (cov `0.848 -> 0.917`, pow `0.622 -> 0.733`); `2_oos_amr` `0.071 -> 0.159` (pow `0.233 -> 0.433`, cov `0.875 -> 0.8125`); `4_smalln_nref251` `0.093 -> 0.227` (cov `0.800 -> 0.909`, pow `0.267 -> 0.667`); `4_smalln_fin` `0/0 -> 6/6 (1.000)`; `4_smalln_nref100` `0.098 -> 0.145`; `suite3_oos_coloc` AUROC `0.970 -> 0.988` (`30/30` H4@0.5, false H4@0.8 `6 -> 5`); `suite4_real_gwas` gold recall **`12/17 (0.706) -> 15/17 (0.882)`** (`0` lost, `+3` gained: `PRCA_HNF1B`, `PRCA_MSMB`, `T2D_KCNJ11`; replication overlap `7/7 -> 10/10`); `0/150` `L = 0` nulls; `6/50` polygenic stress.
-- **Internal real GWAS (45 non-CAD + 4 CAD):** Gold recall `0.900 -> 1.000` (odd dev), `0.818 -> 0.818` (even reg, `LPL` recovered), `0.500 -> 0.500` (v2); V2G Top-1 `0.929` / `0.800` (was `0.933`) / `0.750` (was `0.688`); `0/117` real null FPR; `4/4` CAD recovered (`3/4` Top-1 V2G).
-- **Honest tradeoffs & residuals:**
-  - `5_allele_flip_1pct`: `0.456 (13/14) -> 0.364 (12/14)` (single-locus `r5_02` artefact: even at `0%` clean, `0.1%`, and `5%` flips both `v0.3.1` and `v0.4.0` take the same refinement, and `v0.3.0`/`v0.3.1` kept `13/14` only at `1%` because its coarse grid snapped `tau2` to `1e-5` and retained a dead 3rd component `lbf = 0.035` paying `-3.86` nats; `dELBO` stays strictly positive across the entire `2 * dLL <= 1` interval of all 4 noise parameters; `r5_01` `-0.020` is an exact 3-way `R = 1.0` tie).
-  - `S1b_k12` pooled coverage (`blind_v3..v7`): `604/648 (0.932) -> 632/693 (0.912)` (trading coverage below nominal `0.95` for `+2.0 pp` `K = 12` power, `C2b_k25 52/75`, `k50 100/150`, and `K = 12` AUPRC `0.595 -> 0.596`).
-  - `blind_v3..v7` interleaved 3x wall times: `1.063x–1.157x` (mean `1.124x`) vs `v0.3.1` because unbounded `refine_all_cs` adds `+5.3 s` on `S1b_k12` (`12.5 -> 17.8 s` on `blind_v3`), while all 14 other families combined are **`0.879x`** (`21.2 -> 18.6 s`), `indep_open` is **`0.947x`**, and paired single-locus scaling is `0.915x / 1.022x / 0.920x` (`p = 542 / 1,500 / 3,000`).
-  - `S4_corrupt` coverage down on 7 of 8 splits (odd 0.950 to 0.933, even 0.947 to 0.932, v2 0.968 to 0.967, v3 0.945 to 0.930, v4 0.964 to 0.915, v6 1.000 to 0.967, v7 0.965 to 0.931; pooled 451/476 = 0.947).
-  - `blind_v2` out-of-sample coloc AUROC `1.000 -> 0.970` (`h4_tpr@0.5` `1.00 -> 0.95`, 1 of 20 pairs; compare open-tier 60-pair coloc `0.970 -> 0.988`).
-  - GLGC joint PIP `HNF1A 0.941 -> 0.856`, `APOB 0.731 -> 0.716`; multi-ancestry `S6` AUPRC slightly lower on v4–v7 via shared noise/repair helpers (`_multi.py` itself is byte-identical to `v0.3.1`).
-  - Harsh isolated-causal recovery (40 seeds): `eq_z10_10 p=100` `40 -> 34`, `dom_z8_6 p=100` `39 -> 35`, `dom_z8_6 p=600` `40 -> 37` (while `pD` 60-locus rises `31 -> 40` and `p_iso2` tag FP `p_cpl=100` drops `22 -> 20`).
-  - Adaptive sparse stop rule: replaced order-dependent `ritz_res > 1e-8` (which caused `4/12` `p = 10,000` shuffle flips due to row-ordered DCT-IV alignment) with permutation-invariant `flat_spectrum` (`lam_pos[r_kept // 2] <= 1.05 * lam_min` for `r_kept >= 64`, reusing `1.05` from `flat_tail`): `0/12` `p = 10,000` flips (`3.37e-11`), `5.59 s` (`rho=0.75`, vs `6.07 s` paired `v0.3.1`), `4.03 s` (`rho=0.80`, vs `4.91 s`), `0/135` total shuffle flips across `p = 2,600 / 10,000 / 50,000`; `p = 3,600` banded `(10, 0.8)` (`flat_spectrum k = 64`) trades `13/14` TP (`2/1` FP, `max_dpip = 0.972`) vs dense. Phase-1 Student-`t_3` MLE is biased upward (`1.33–1.38`) on pure-null truncated thin spectra; the three `v0.3.1` weighted-median/`chi2_m` unit tests were retired with the median estimator they tested and replaced by Student-`t_3` / Block-Krylov tests.
-  - 8-split pooled `S3_xanc`: `79/97 (0.814) -> 73/92 (0.793)`; `blind_even S5c[27]` remains `1/400` residual (`pip = 1.0, out_p = 0.769`); `NullOv` `46 -> 45/500` (`n200_c2.0_o0.5: 6 -> 9`); `real_gwas_med_pip_spearman` `0.528 -> 0.525`; `pD` fresh `60`-locus `sig_fp 3 -> 4` (`tag_fp 12 -> 12`, `sig_tp 51 -> 53`, `iso_causal 31 -> 40`).
+### Fixed
+- Added a local LD-mismatch state to corruption repair, reducing false credible sets caused by outlier promotion on cross-ancestry null loci.
+- Replaced the order-dependent sparse stopping criterion with a permutation-invariant rule, eliminating variant-order sensitivity in sparse fine-mapping results.
+
+### Known limitations
+- Refining all active credible sets increases runtime on loci with many causal signals (about 12% slower on average on high-multiplicity workloads), although simpler regions are faster.
+- Credible-set coverage drops below the nominal target on high-multiplicity loci (91.2%) and declines slightly across most evaluations with corrupted summary statistics.
+- Recall is slightly lower on cross-ancestry loci (79.3%), allele-flip loci, and harsh isolated-causal simulations, with small AUPRC or PIP decreases on some multi-ancestry and real-GWAS regions.
+- Out-of-sample colocalization AUROC declined on a smaller evaluation set (to 0.970), and top-ranked variant-to-gene accuracy dropped on a real-GWAS cohort despite improvements elsewhere.
+- Sparse early stopping on banded LD can miss signals or add false positives, truncated pure-null spectra bias noise upward (up to 1.38x), and some stress cases show slightly more false positives.
 
 ## [0.3.1] - 2026-12-20
 
-Pure, zero-trade matrix-free large-locus patch (`4 files changed, 1369 insertions(+), 153 deletions(-)` across `src/apsidal/`; `_link.py`, `_multi.py`, `_reference.py`, `_native.py`, `_types.py`, and `csrc/apsidal_core.cpp` are **byte-identical** to `v0.3.0`; typed AST `1,152 -> 1,617`, `+465`; zero RNG calls; `67/67` native / `66 passed, 1 skipped` pure-Python pytest). All dense `p < 32,768` fine-mapping, colocalization, multi-ancestry, and V2G outputs are **bit-identical (`0.0` diff)** to `v0.3.0`.
-
 ### Added
-- **Matrix-free & factored large-locus solver (`src/apsidal/_spectral.py`, `__init__.py`, `_finemap.py`, `_coloc.py`):**
-  - Exported `FactoredLD`, `SpectralLD` (with `ritz_residual`), and `prepare_spectral_ld`. `FactoredLD(X)` (`n_ref x p`) computes the **exact** positive spectrum via `n_ref x n_ref` Gram `eigh` with exact `col_v^2` isolated-variant detection (`tol = 1e-12`).
-  - `scipy.sparse` and symmetric `LinearOperator` inputs (verified by a deterministic 3-probe symmetry check) compute a **truncated leading rank-`k` approximation** (default `max_rank = 64`, overridable via `prepare_spectral_ld(R, max_rank=...)` passed directly to `finemap()` / `coloc()`) via deterministic depth-3 thick-restart Block-Krylov (`oversample = 64`, relative Ritz residual `<= 1e-8` or `200` restarts, whichever comes first; zero RNG calls) with exact tie-group trimming (`tol = 1e-6 * scale`) at the rank-`k` cut `lam.size == 0` guards, exact weighted median across kept modes and pooled tail on both sides of `n_pos == n_imp_pos_act` (with exact `chi2_m / m` null median scaling `2 * gammaincinv(m/2, 0.5) / m` for pooled tied eigen-groups of size `m`, verified on `p=600` paired blocks at `max_rank=599`: robust scale `2.025 -> 1.467` vs dense `1.458`, true sets `8 -> 11` matching dense `11`, `0` null FP), and `diagnostics["sparse_ritz_residual"]` (omitted on dense/`FactoredLD` calls). Supported for `finemap` and `coloc` (`finemap_multi_ancestry` takes dense arrays). Note: truncated sparse inputs see only leading eigenpairs, so negative eigenvalues are not reflected in `diagnostics["lam_min_raw"]`.
-  - Dense arrays with `p >= 32,768` (or free CUDA VRAM `< 6 * 8 * n_cpl^2`) raise a pre-copy `ValueError` advising factored/sparse input (`0.00005 s` on a zero-stride view).
-  - **Standalone `p = 50,000` (4 CPU threads):** `FactoredLD(250 x 50,000)` `2.56 s` (`722 MB` RSS, `0/5` null FP); `FactoredLD(2,504 x 50,000)` `8.36 s` (`7,070 MB`, `0/5` null FP); sparse banded `bw=10, rho=0.75` (`max_rank=64`) `55.60 s` (`843 MB`, `ritz_residual = 4.50e-6`, `0/5` null FP).
-  - **`p = 10,000` sparse convergence (position order, 4t):** `bw=10, rho=0.75` reaches `8.91e-9 <= 1e-8` in `4.17 s`; `rho=0.80` reaches `9.71e-9 <= 1e-8` in `3.36 s` (randomly permuted and flipped, 2t: stops at 200-restart cap at `1.97e-8` with `0/12` CS flips at `p = 10,000` and `4.8e-4` with `0/3` CS flips at `p = 50,000`).
-  - **Order/flip/repeat invariance (`p = 2,600`):** `0/48` banded (`max|dPIP| = 1.70e-9`), `0/36` identical 130x tiled (`4.00e-15`, `0/12` null), `0/36` paired (`4.53e-9`, `0/12` null), `12/12` MD5 hashes identical between 1t and 2t.
-  - Added `tests/test_matrix_free.py` + 7 `v0.3.1` regression tests (`67` total, incl. rank-weighted-median continuity and tied-eigenvalue pooling).
-- **Paired 3x 1000G CPU 8t dense scaling vs `v0.3.0`:** `SORT1 (542)` `0.048 -> 0.049 s (1.01x)`, `odd chr1 (2,000)` `0.526 -> 0.516 s (0.98x)`, `odd chr (3,000)` `1.051 -> 1.036 s (0.99x)`; isolated `p=3,000` peak RSS `998.6 -> 998.8 MiB` (within spread).
-- **Open `C3` constant cliffs remaining (`C3_CONSTANT_AUDIT.md`):** **13 open rows** (`12` inherited from `v0.3.0` + `#13` default truncated sparse `max_rank = 64`).
+- Added `FactoredLD`, `SpectralLD`, and `prepare_spectral_ld` for matrix-free large-locus fine-mapping (`finemap`) and colocalization (`coloc`) without forming dense LD matrices.
+- `FactoredLD` accepts a factored matrix `X` and computes its exact positive LD spectrum, scaling to 50,000 variants in seconds.
+- Added deterministic `scipy.sparse` and symmetric `LinearOperator` LD inputs for `finemap` and `coloc` using a truncated approximation (default `max_rank` of 64 via `prepare_spectral_ld`), invariant to variant order and sign flips.
+- Added `sparse_ritz_residual` to `diagnostics` (and `ritz_residual` on `SpectralLD`) to report convergence of sparse LD approximations; it is omitted for dense and `FactoredLD` runs.
+
+### Changed
+- Dense LD arrays with 32,768 or more variants, or exceeding available CUDA memory, now immediately raise a `ValueError` advising factored or sparse input.
+- Dense fine-mapping, colocalization, multi-ancestry, and V2G results for fewer than 32,768 variants remain identical to version 0.3.0, with matching runtime and memory use.
+
+### Known limitations
+- `finemap_multi_ancestry` still requires dense LD arrays; `FactoredLD` and sparse LD inputs are supported only in `finemap` and `coloc`.
+- Sparse and `LinearOperator` LD inputs use a truncated leading-rank approximation rather than the full spectrum (default `max_rank` of 64).
+- Sparse LD runs are slower than `FactoredLD` on large loci (about 56 seconds versus a few seconds for `FactoredLD`).
+- Because truncated sparse inputs only capture leading eigenpairs, negative eigenvalues are not reflected in `diagnostics["lam_min_raw"]`.
+- On large or permuted sparse loci (up to 50,000 variants), the iterative solver may hit its restart cap before full convergence, though credible sets were unchanged.
 
 ## [0.3.0] - 2026-12-20
 
-Focused robustness release (`3 files changed, 119 insertions(+), 36 deletions(-)` across `src/apsidal/`, touching only `_finemap.py`, `_multi.py`, and `__init__.py`; `_spectral.py`, `_reference.py`, and `_coloc.py` are byte-for-byte identical to `v0.2.2`; net `+13` AST numeric literals with zero new non-trivial constants). Carries all `main` commits through `f02b409` (including `.github/workflows/ci.yml` and #8; closes #7).
-
 ### Changed
-- **Pooled nullspace corruption scoring (`src/apsidal/_finemap.py`):** `_gauss_mle_ll` evaluates `spectral_variance` on `lam_pool` and `q_pool[active]` from `pool_nullspace_energy` and applies a one-sided pooled `ker(R)` floor `max(1e-10, q0_bar)` when the union active mask includes nullspace modes (preserving rotation invariance across modes in `(0, tol_null]`). Raises `S4` outlier AUROC to `1.000` (`0.99976–0.99989` raw, rounded to 3 dp) on 6 of 8 disjoint 1000G splits (`dev_odd` `0.957 -> 1.000`, `blind_even` `1.000`, `blind_v3` `0.908 -> 1.000` with `S4` coverage `0.927 -> 0.945`, `blind_v4` `0.953 -> 1.000`, `blind_v5` `0.999` with `S4` coverage `0.983 -> 1.000`, `blind_v6` `0.954 -> 1.000`, `blind_v7` `0.909 -> 1.000`), and lifts `blind_v6` `S2c` power `0.689 -> 0.711`.
-- **Multi-ancestry masked-variant cross-LD projection (`src/apsidal/_multi.py`):** Projects variants masked in ancestry `m` yet observed in at least one other ancestry onto `m`'s active eigenbasis via `G_miss = U_m^T R_m[O_m, miss]`, enforcing the exact PSD Schur bound `r_Schur^2 <= 1`, symmetrizing with finite-side preservation on one-sided `NaN`s (note: masked rows/columns of `R_m` are now read and clipped to `[-1, 1]`; use symmetric entries or `NaN` for missing cross-LD), and filtering credible-set purity in `_extract_mv_cs` over all finite observed-or-cross-LD pairs so disjointly observed high-LD twins are retained. Raises masked-causal recovery on 30 imbalanced-N (`1.2M / 95k / 80k`) odd-chromosome 1000G loci from `8/19` (EAS) and `7/20` (AFR) to `17/18` and `17/18`, with `0.0` change in `_multi.py` on all unmasked ancestries (including indefinite banded LD with or without isolated variants, and `0.00000` `S6` delta across all 8 of 8 splits).
+- Fine-mapping outlier scoring now pools LD nullspace energy with a one-sided floor while preserving rotation invariance, lifting outlier AUROC to near 1.000 and real-GWAS recall from 11/17 to 12/17.
+- Multi-ancestry fine-mapping now projects masked variants using cross-LD and retains disjoint high-LD pairs in credible sets, raising masked-causal recovery in imbalanced cohorts to 17/18 without altering unmasked ancestries.
+- Masked rows and columns of multi-ancestry LD matrices are now read and clipped to [-1, 1]; supply symmetric cross-LD entries or NaN when missing (one-sided NaNs keep the finite value).
 
-### Added
-- 4 new regression tests in `tests/test_apsidal.py` (53 tests total, preserving all 49 existing tests including #8 verbatim): isolated-variant twin parity & null-block recall, masked cross-LD + disjoint twins + one-sided `NaN`, indefinite (`p = 1,000`) & rank-deficient `coloc` finiteness with 0 warnings + both-orders trait-swap null symmetry, and `_gauss_mle_ll` nullspace rotation + 4-entrypoint permutation invariance.
-- 5 additional disjoint 1000G GRCh38 validation splits (`blind_v3`–`blind_v7`; 47–48 loci and 1,073 cases each, >= 3 Mb separation from all prior blocks) recorded with SHA-256 digests and exact prior-candidate evaluation counts in `benchmarks/numbers.json`.
-
-### Verification, Tradeoffs & Open Constant Cliffs
-- All 16 frozen thresholds pass on `dev_odd` (`0.64212 -> 0.64215`) and `blind_even` (`0.63155 -> 0.63156`). Across all 8 splits (8,584 cases): `S1`, `K=12`, `S3_xanc` (`79/97 = 0.814` pooled), `S6_multi_anc` (`0.00000` on 8/8 splits), `S7_coloc` (exact `v0.2.2`), synthetic nulls (`28/2,400`), real GWAS nulls (`0/117`), `both-orders` coloc null (`0/100`, `max |swap diff| = 3.795e-19`), and structureless Gaussian nulls (`0/54`) have zero regressions. On the independent open-tier suite: `real_gwas_gold_recall` rises `11/17 -> 12/17` (`0.647 -> 0.706`), `coloc_highld_oos` stays exact `v0.2.2` (`AUROC 0.970`, `30/30` H4@0.5, `6/30` false H4@0.8), `0/150` `L=0` nulls, `106.0 s` (vs `113.9 ± 12.6 s` base). `pytest`: 53/53 passed (native), 52 passed / 1 skipped (`APSIDAL_DISABLE_NATIVE=1`).
-- **Runtime & memory:** Paired 3x 1000G CPU 8-thread single-locus wall time is `0.76x* / 0.99x / 1.00x` (`p = 542 / 2,000 / 3,000`; SORT1 raw `0.0750 / 0.0990 s` reflects one `0.152 s` base run). Full 1,073-case sim suites (`v3`–`v7`) are **`1.01x–1.04x`** vs 3x `v0.2.2` base means (`108.3–116.5 s` vs `107.1–114.8 s`, every split within the 3-run spread `4.3–6.0 s`). Isolated `p = 3,000` peak RSS is `754.8 vs 754.9 MiB`.
-- **Honest tradeoffs & preserved limitations vs `v0.2.2`:**
-  - On **indefinite** LD (`lam_min < 0`), supplying nonzero masked cross-LD switches that ancestry to `lam_clean` (zeroing modes `<= 4 * |lam_min_raw|` for the PSD Schur bound), reducing causal-variant resolution on observed variants (`lam_min = -0.527`, 30 loci: mean causal PIP `0.789 -> 0.652` at a `1e-9` entry and `0.644` with real cross-LD; causal in a credible set `28 -> 26 -> 24` of 30; total CS counts `29 / 30 / 28`; `0.0` / `2e-14` on PSD LD).
-  - Tiny (`<= 0.006`) ripples from pooled-nullspace scoring: `blind_v2` `oos_mean_auprc` `0.1909 -> 0.1901`, `indep_open` `oos_amr_auprc` `0.07119 -> 0.07114`, and joint GLGC PIPs (`APOE 0.9466 -> 0.9464`, `APOB 0.7362 -> 0.7306`, `HNF1A 0.9413 -> 0.9411`).
-  - Isolated-variant variance law and credible sets remain unchanged from `v0.2.2` (`_spectral.py` and `_reference.py` are byte-for-byte `v0.2.2`; `39/40` hidden-tag singletons in `C3a`, `40/40` in `p_iso2` at `p_cpl = 600`; individual PIPs can still move slightly via pooled-nullspace scoring); calibrated mixed tag-vs-causal inference is targeted for `v0.4.0`.
-  - Colocalization (`_coloc.py`) remains byte-for-byte `v0.2.2` (`46/500` inflated-overlap null false H4s; single-step overlap probe leaves `|rho| = 0.514` on 2-signal empty-fit OOS pairs; on severely non-PSD matrices where `4 * |lam_min_raw|` pools a coupled block, `coloc` stays finite with 0 warnings but outlier-repair log-BF varies with isolated noise); the multi-step PSD-projected probe with scale-invariant LD-fidelity weighting is deferred to `v0.4.0`.
-- **Open `C3` constant cliffs remaining (`C3_CONSTANT_AUDIT.md`):** **12 open rows** remain (10 pre-existing Section B rows + 2 reclassified pre-existing `v0.2.2` rows: `tol_q` and `4.0`; 3 standalone `coloc()` priors are accepted as declared priors to leave in `v0.4.0`).
+### Known limitations
+- On indefinite LD matrices, supplying nonzero masked cross-LD triggers stricter eigenvalue filtering that lowers observed-variant causal PIPs and credible-set recall (mean causal PIP drops to 0.644 on severely indefinite loci).
+- Pooled nullspace scoring causes small downward shifts (at most 0.006) in some out-of-sample AUPRC scores and joint real-GWAS variant PIPs.
+- Full multi-locus runs are marginally slower than in the previous release (up to 1.04x runtime, within normal run-to-run variation).
+- Isolated variants uncoupled from LD blocks remain unchanged from the previous release and still frequently form single-variant credible sets on hidden tags; calibrated tag-versus-causal inference is planned for v0.4.0.
+- `coloc()` is unchanged, keeping inflated-overlap false positives (46/500), residual bias on two-signal pairs, and outlier-repair sensitivity to isolated noise on severely non-PSD matrices; updates await v0.4.0.
 
 ## [0.2.2] - 2026-12-19
 
 ### Fixed
-- **Multi-ancestry LD-neighbor corruption diagnostics (#1, @birnayt):** Reused the per-ancestry Bayesian-cleaned `flip_prob` and `outlier_prob` directly from `_clean_z_bayesian` instead of re-running single-shot `_corruption_estep` on unrepaired `z_raw`, preventing false-positive corruption cascades on clean LD neighbors and aligning with single-locus `finemap` (`src/apsidal/_multi.py`).
-- **Single-variant (`p = 1`) boundary and noise absorption (#2, @birnayt):** Returned `(1.0, 0.0, 0.0)` from `_estimate_noise_params` when `p <= 1` so single-variant loci cannot absorb signal into `sigma2`, and gated `_solve_single_locus` on `v1 > 0 and lbf_m > lbf_enter` to match `p >= 2` (`src/apsidal/_finemap.py`).
-- **Isolated eigenmodes under indefinite LD (#3, @birnayt):** Preserved isolated canonical unit-eigenvalue variants (`| is_isolated`) across `pool_nullspace_energy` and `active_spectral_mask` when a disconnected coupled block has a negative eigenvalue large enough to push the global tolerance above 1.0; leaves PSD LD matrices unchanged (`src/apsidal/_spectral.py`, `_finemap.py`, `_multi.py`, `_reference.py`).
-- **Deterministic credible-set deduplication (#4, @birnayt):** Processed credible-set deduplication in descending `(-lbf, -v, i)` order in both single- and multi-ancestry solvers (reordering all 7 per-component lists in lockstep in `_multi.py`) so stronger supersets do not leave overlapping weaker subsets behind (`src/apsidal/_finemap.py`, `_multi.py`).
-- **Non-finite evidence and PIP guards in `link_genes` (#5, @birnayt):** Raised `ValueError` on non-finite `pip` before clipping and skipped or zeroed non-finite (`NaN`, `±inf`, `pd.NA`) eQTL and chromatin-link inputs (`src/apsidal/_link.py`).
-- **Single-ancestry mask parity in `finemap_multi_ancestry` (#6, @birnayt):** Validated shapes and `len(masks) == 1` before masking for `M = 1` so masked-out `NaN`s are accepted consistently with `M >= 2`, while unmasked entries remain validated by `_solve_single_locus` (`src/apsidal/_multi.py`).
-
-### Added
-- 16 new regression tests across 6 test files covering #1–#6 (47 tests total).
-
-### Verification
-- Side-by-side real-LD 1000 Genomes GRCh38 benchmark (`dev_odd`, `blind_even`, `blind_v2`; 3,219 cases, 45 real GWAS loci, 117 real null blocks) matched v0.2.1 with 0 metric diffs (tolerance 1e-9), 0 per-locus diffs, 16/16 frozen gates passing on both `dev_odd` and `blind_even`, 0/117 real nulls, and 440.18 s vs 440.65 s total wall time.
+- In `finemap_multi_ancestry`, reused cleaned flip and outlier probabilities to match `finemap` and prevent false-positive corruption cascades on clean LD neighbors, and validated `masks` so single-ancestry inputs accept masked-out NaN values.
+- Fixed single-variant loci so signal is not absorbed into the noise parameter and signal-entry criteria match multi-variant loci.
+- Preserved isolated variants in indefinite LD matrices when a disconnected block has a large negative eigenvalue; positive semidefinite LD matrices are unchanged.
+- Made credible-set deduplication deterministic in single- and multi-ancestry solvers by processing components in descending evidence order, preventing stronger supersets from leaving overlapping weaker subsets behind.
+- In `link_genes`, raised `ValueError` on non-finite `pip` values before clipping, and skipped or zeroed non-finite eQTL and chromatin-link inputs.
 
 ## [0.2.1] - 2026-12-19
 
 ### Changed
-- **Removed 5 unnecessary constants/caps (`C3` constant canonicalization; see [C3_CONSTANT_AUDIT.md](C3_CONSTANT_AUDIT.md)):**
-  - Removed the `8`-component cap (`comps[:8]`) in `_coloc.py`, eliminating a cliff where a shared causal variant ranked 9th+ was dropped (`12`-signal colocalization sharing the weakest 12th signal rose from `1/9` to `9/9`).
-  - Removed the `0.05` re-clean probability gate in `_coloc.py`; `_clean_for_coloc` now applies `_clean_z_bayesian` unconditionally for `p > 1` and non-zero `z` to match `finemap` BMA output.
-  - Removed the `0.85` / `0.80` pass-2 repair trigger in `_finemap.py`; pass 2 now runs whenever pass 1 modifies at least one entry (`max |z_c1 - z| > 1e-8`), with exact-Jacobian `log_BF` selecting the better candidate (and skipping wasted estimation on clean loci).
-  - Removed the hardcoded `60`-step repair ceiling in `_finemap.py` (`max(1, p // 5)` scales cleanly with locus size `p`).
-- **Branch-free residual overlap probe (`_coloc.py`):** Replaced the `L == 0` zero-default signal energy in `_estimate_rho_overlap` with `e_fit + sigmoid(lbf_probe - log(1 + m_eff)) * E_probe[||b||^2] / s2_p` evaluated on the residual `r = z - R beta_mean` for every `L >= 0`, using a uniform prior and robust marginal scale `s2_p = max(sigma^2, median(r^2) / _CHI2_1_MEDIAN)` (zero new constants). Resolves the single remaining empty-fit out-of-sample case on `dev_odd` (`S7d_oos` AUROC `0.978 -> 1.000`, `H4` TPR `0.900 -> 1.000`, `max |rho_hat| 0.781 -> 0.190`).
-- **Updated real-LD 1000G benchmarks (`8` CPU threads):** `dev_odd` passes (`0.64212`, `S7d_oos` `1.000 / 0.100 FPR`), `blind_even` passes and improves (`0.62980 -> 0.63155`, `OOS` AUPRC `0.168 -> 0.178`, `OOS` power `0.456 -> 0.463`), and `blind_v2` `OOS` AUPRC ticks up (`0.1905 -> 0.1909`) with all coverages, null FPRs (`0/300` synthetic, `0/117` real), and real GWAS metrics unchanged.
-
-### Added
-- [C3_CONSTANT_AUDIT.md](C3_CONSTANT_AUDIT.md) classifying every Python AST numeric literal (`305`), C++ literal, and small-integer algorithmic literal with empirical perturbation results.
-- 4 regression tests covering empty-fit strong-OOS attenuation, unconditional BMA re-cleaning, zero-prior probe invariance, uncapped `> 8`-component colocalization, and inflated overlapped null retention (`31` tests total).
+- Removed the cap on signal components in colocalization, so weaker shared causal variants in multi-signal loci are no longer dropped.
+- Colocalization now applies Bayesian z-score cleaning unconditionally for multi-variant loci with non-zero z-scores, matching `finemap` BMA output.
+- Fine-mapping now runs its second repair pass whenever the first pass modifies any z-score, selecting the better candidate by exact-Jacobian log Bayes factor and skipping unnecessary estimation on clean loci.
+- Fine-mapping repair steps now scale with locus size instead of stopping at a fixed ceiling.
+- Sample-overlap estimation in colocalization now evaluates residual signal energy even for empty fits, reducing inflated overlap estimates and improving out-of-sample sensitivity while preserving coverage and null false-positive rates.
 
 ## [0.2.0] - 2026-12-19
 
 ### Changed
-- **Simplified 3-component spectral covariance (`_finemap.py`, `_spectral.py`):** Removed the fractional `s_half * R^{1/2}` term and its Phase-2 L-BFGS-B M-step, returning to the exact 3-component spectral covariance `Sigma = sigma^2 ((1 - s) R + s I) + tau^2 R^2` (subject to `sigma^2 (1 - s) >= 1`). This removes an extra variance component, eliminates suppressor false credible sets under mismatched LD, reduces full `blind_v2` evaluation runtime (`223.6 s -> 177.7 s`), tightens CPU-vs-H100 parity to `<= 1.33e-13`, improves cross-continental coverage (`0.765 -> 0.923` on `dev_odd`, `0.636 -> 0.833` on `blind_even`, `0.737 -> 0.889` on `blind_v2`), and raises real-GWAS gold-variant recall on `dev_odd` (`0.800 -> 0.900`) and `blind_even` (`0.727 -> 0.818`; unchanged `0.500 -> 0.500` on `blind_v2`). Tradeoffs: mean out-of-sample power is lower (`0.522 -> 0.389` on `blind_v2`, `0.500 -> 0.456` on `blind_even`, `0.541 -> 0.493` on `dev_odd`), single-ancestry cross-continental power is lower (`0.209 -> 0.119` `blind_v2`, `0.224 -> 0.164` `blind_even`, `0.194 -> 0.179` `dev_odd`), and `dev_odd` polygenic-null FPR moved `0.020 -> 0.040`.
-- **Exchangeable unobserved-LD variance for monomorphic variants (`_finemap.py`):** When a locus contains both coupled (`n_cpl > 0`) and isolated/monomorphic (`n_iso > 0`) reference variants, adds `w_mis * sig_cpl` to `d_iso` with zero threshold gate, using `w_mis = mean(clip((sigma^2 * s) / d_cpl, 0, 1))` and `sig_cpl = max(0, mean(uz_cpl^2) - 1)`. Prevents monomorphic reference variants tagging a coupled causal signal from forming spurious singleton credible sets while leaving matched LD (`s = 0`) and exact-identity LD (`n_cpl = 0`) untouched.
-- **Conditional-marginal colocalization and sampling-noise-weighted overlap (`_coloc.py`):**
-  - Replaced `Sigma^{-1}`-whitened component Bayes factors with exact conditional-marginal residuals `r_l = z_clean - R b_{-l}` (with unit marginal sampling variance and per-SNP IBSS posterior-variance propagation `a_l = 1 / (1 + var_other)` for `L > 1` (used consistently in both independent and overlap-adjusted paths for continuity at `|rho| = 1e-3`)), matching Wakefield ABF on single-signal out-of-sample LD while preserving `1.000 / 1.000` multi-signal (`K = 2` vs `K = 2`) accuracy.
-  - Replaced uniform-weight Spearman residual correlation in `_estimate_rho_overlap` with Wishart-attenuated, scale- and sign-invariant symmetrized van der Waerden normal-score correlation using mode weights `1 / (1 + wm * eb)` and global noise-to-total attenuation `1 / sqrt((1 + mean(wm_1) * eb_1) * (1 + mean(wm_2) * eb_2))` where `eb = E[||b||^2] / sigma^2` (zero hard exit; `0.50` on finite-reference nulls at `n_ref = 500`, `0.349–0.381` on signal-bearing matched `rho = 0.50` suites, and `mean |rho_hat| = 0.055–0.085` on independent out-of-sample LD pairs).
-  - Divided standalone `coloc` per-pair `p4` prior by `L1 * L2`, dropping 3-vs-3 distinct-causal false positives at `z = 10` (`40` seeds, `r = 0.44` and `r = 0.72`) to `0/40` with `40/40` shared-1 recovery (preserving `coloc_multi`'s `v0.1.0` return schema and `coloc_batch`'s `mean_rho_overlap` diagnostic). Raised `ValueError` when a non-zero `rho_overlap` is explicitly passed alongside `R2`.
-  - Passed `SpectralLD` directly into internal colocalization helpers.
-- **Length-normalized gene-body prior (`_link.py`):** Replaced the flat `+1.0` gene-body log-odds bonus with `log1p(sqrt(d0 / max(end - start, 1000)))` reusing `d0 = 10,000 bp` (selected among 6 candidate formulas on the 29 `dev_odd` + `blind_even` loci, with a 1 kb minimum gene-length floor). V2G top-1 is `0.929` (`dev_odd`), `0.933` (`blind_even`), and `0.688` (`blind_v2`, unchanged from `v0.1.0` `0.688`, vs `0.563` nearest-TSS).
-- **Two-slot minimum eigendecomposition cache retention (`_spectral.py`):** Kept the `512 MiB` LRU byte budget while retaining at least the 2 most recent entries, eliminating self-eviction during two-LD-matrix `coloc(R1, R2)` at `p = 5,000` (`2` `eigh` calls instead of `3`).
+- Simplified fine-mapping to a three-component spectral covariance model, speeding up runs, eliminating mismatched-LD suppressor false credible sets, and improving cross-continental coverage and real-GWAS causal-variant recall.
+- Switched colocalization to conditional-marginal residuals with multi-signal variance propagation and scaled standalone `coloc` priors by signal-pair count, eliminating distinct-causal false positives while preserving `coloc_multi` and `coloc_batch` outputs.
+- Replaced the colocalization sample-overlap estimator with a noise-weighted, scale- and sign-invariant normal-score correlation; `coloc` now raises `ValueError` when a non-zero `rho_overlap` is passed alongside `R2`.
+- Replaced the flat gene-body bonus in variant-to-gene linking with a gene-length-normalized prior, giving shorter genes higher weight than very long genes.
+- Retained at least the two most recent LD eigendecompositions in the cache, avoiding redundant recomputation during two-matrix `coloc` calls on large loci.
 
 ### Fixed
-- Updated held-out split phrasing in `CLAIM.md:35` for consistency across repository documentation.
-- Increased credible-set tie-break tolerance from `1e-12` to `1e-8` in `_finemap.py` and `_multi.py` so BLAS thread-count rounding never flips tied multi-ancestry variants across the boundary (`0/30` CS diffs across 1, 8, and 32 threads).
-- Added regression tests covering isolated-variant continuity at `s = 0`, mixed-LD twin-reference parity, `coloc_multi` schema, `rho` continuity/scale/sign invariance, `coloc(R2, rho_overlap)` rejection, isolated matched causals, 3-vs-3 colocalization, and 2-slot cache retention (27 tests total).
+- Propagated mismatched-LD variance to isolated or monomorphic reference variants when correlated variants are present, preventing spurious singleton credible sets without altering matched-LD or identity-LD results.
+- Relaxed credible-set tie-breaking tolerance so minor floating-point rounding differences across thread counts no longer flip tied multi-ancestry variants across credible-set boundaries.
 
-### Added
-- Previously untouched `blind_v2` validation split (frozen before `v0.2.0` edits; evaluated once before audit fixes and re-run once after audit fixes) (41 brand-new 1000G GRCh38 loci, 1,073 cases, 16 brand-new real GWAS loci including height, type 1 diabetes, and ulcerative colitis, plus 62 real GWAS null block-trait pairs; `0/117` combined real GWAS nulls flagged across all three splits).
+### Known limitations
+- Mean out-of-sample fine-mapping power is lower under the simplified covariance model (as low as 0.389).
+- Single-ancestry cross-continental fine-mapping power is lower under the simplified covariance model (as low as 0.119).
+- The false-positive rate on polygenic null loci increased under the simplified covariance model (up to 0.040).
+- Sample-overlap correlation estimates in colocalization are attenuated toward zero in signal-bearing regions, underestimating true overlap when causal signals are present.
 
 ## [0.1.0] - 2026-12-19
 
 ### Added
-- **Spectral-tempered dynamic fine-mapping (`finemap`, `finemap_batch`):** Unbounded dynamic sum-of-single-effects solver using a 4-component fractional-spectral noise covariance (`a1 * R + a0 * I + ah * R^{1/2} + a2 * R^2` with `a1 >= 1`), two-phase Student-t/Gaussian variational EM, Galwey `log(1 + m_eff)` component prior, and locked-noise exact-ELBO drop-CS refinement.
-- **Nullspace rotation invariance:** Peels off isolated variants as canonical basis eigenvectors, pools squared energies across coupled `ker(R)` (without pooling repeated positive eigenvalues), and applies exact Gaussian likelihood to `ker(R)` during Phase-1 growth, ensuring invariance to orthogonal eigenbasis choice, BLAS thread count, and variant permutation.
-- **Bayesian model-averaged corruption repair:** Sequential tie-safe 4-state leave-one-out repair (clean, allele flip, outlier spike, true causal) combined continuously with raw summary statistics via exact-Jacobian Gaussian profile-ML Bayes factors, reporting calibrated `flip_prob` and `outlier_prob` per variant.
-- **Multi-ancestry fine-mapping (`finemap_multi_ancestry`):** Shared causal-indicator inference across ancestries with per-ancestry spectral mismatch covariance, correlated heterogeneous ancestral effect priors, and optional variant masks for ancestry-specific alleles.
-- **Overlap-adjusted empirical-Bayes colocalization (`coloc`, `coloc_batch`, `coloc_multi`):** Learns `(p0, p1, p2, p3, p4)` jointly across loci via EM without fixed `p1/p2/p12` defaults, estimates `rho_overlap` from whitened spectral residuals using Moran's Spearman-to-Pearson transform with James-Stein shrinkage, and evaluates exact all-pairs 2x2 overlap-adjusted bivariate Bayes factors (`p <= 2048`).
-- **Empirical-Bayes functional priors:** Strictly concave L-BFGS-B MacKay ARD with multiplicity-adjusted Laplace-BMA shrinkage in `finemap_batch`, returning weights in original feature units and collapsing cleanly to uniform priors under uninformative annotations.
-- **Variant-to-gene linking (`link_genes`):** Integrates PIP-weighted credible sets with TSS distance decay, gene-body/exon/coding annotations, eQTL colocalization, and optional regulatory inputs from INTAGLIO, nomos, and Isocline.
-- **Portable C++20 kernel & optional CUDA acceleration:** Disjoint-slice OpenMP C++20 kernels (`1t == Nt` bit-identical) for SER grid search, exact all-pairs H3 colocalization, and Gaussian spectral grid evaluation, with automatic exact NumPy fallback and optional PyTorch CUDA float64 eigendecomposition for large loci.
-- **Executable twin reference (`apsidal._reference`):** Explicit dense-matrix fixed-noise IBSS reference matching the fast spectral solver to `<= 2.2e-13` in PIP across full-rank, rank-deficient, and indefinite LD matrices.
-
----
-
-## Historical Benchmark Tables (Migrated from README)
-
-Detailed paired benchmark tables from prior releases are preserved here for provenance.
-
-### v0.17.0 Highlights: Individual-Level Cis-eQTL, Dense In-Sample GWAS & Ledoit-Wolf Panel vs v0.16.0 & susieR 0.14.2 (Paired Single-Hardware)
-
-| Benchmark | APSIDAL 0.16.0 / susieR 0.14.2 | APSIDAL 0.17.0 | Delta |
-|---|---:|---:|---:|
-| Open-suite full parity vs v0.16.0 (max metric drift) | 0.0000 | 0.0000 | Bit-exact 0.0 native parity |
-| Open-suite full 1-thread runtime (4x balanced AB/BA median) | 442.07 s | 441.73 s | Unchanged (-0.08%, within noise) |
-| Open-suite full peak RSS (4x balanced 1t median) | 486.07 MiB | 485.03 MiB | Unchanged (-0.21%, within noise) |
-| Cis-eQTL p = 2,000, n = 450 AUPRC (50 1000G-LD genes) | 0.3259 (susieR 0.14.2 L=10) | 0.3600 (`finemap_qtl`) | +3.41 pp AUPRC |
-| Cis-eQTL p = 2,000, n = 450 95% CS Recall (Cov / Med CS) | 0.8374 (0.9107 / 12.5) | 0.8780 (0.9554 / 13.0) | +4.07 pp Recall, +4.46 pp Cov |
-| Cis-eQTL nulls (100 perm + 50 rank-INT t3 CS FP) | 1 / 150 (susieR 0.14.2 L=10) | 0 / 150 (`finemap_qtl`) | 0 FP, faster null call (0.181 vs 0.266 s) |
-| Dense block-AR(1) K = 16 95% CS Recall (Cov / AUPRC) | 0.8438 (v0.16.0) / 0.9125 (susieR L=50) | 0.9500 (1.0000 / 1.0000) | +10.6 pp vs v0.16.0, +3.8 pp vs susieR L=50 |
-| Dense block-AR(1) K = 30 95% CS Recall (Cov / AUPRC) | 0.6533 (v0.16.0) / 0.4733 (susieR L=50) | 0.8600 (1.0000 / 0.9940) | +20.7 pp vs v0.16.0, +38.7 pp vs susieR L=50 |
-| Dense block-AR(1) K = 50 95% CS Recall (Cov / AUPRC / PIP>=0.9) | 0.0080 (v0.16.0) / 0.3560 (173 TP, susieR L=50) | 0.8240 (0.9975 / 0.9946 / 464 TP, 1 FP) | +81.6 pp vs v0.16.0, +46.8 pp vs susieR L=50 (419.4 s) |
-| Inflated exact-LD nulls (100 1000G loci, 1.6x & 2.0x var) | 6 / 100 CS FP (susieR 0.14.2 L=10) | 0 / 100 CS FP (`finemap_insample`) | 0 FP under 1.26x-1.41x SE inflation |
-| Same-pop `Panel(R)` n' = 500 AUPRC / Rec / Cov (Null25) | 0.3135 / 0.7049 / 0.9730 (v0.16.0); 0.2729 / 0.6393 / 0.7600 (susieR) | 0.2647 / 0.4918 / 0.8529 (0 / 25) | +9.3 pp Cov vs susieR; lowest AUPRC and recall |
-| Same-pop `Panel(R)` n' = 1,000 AUPRC / Rec / Cov (Null25) | 0.2869 / 0.7869 / 0.9565 (v0.16.0); 0.2751 / 0.6721 / 0.8200 (susieR) | 0.2924 / 0.6066 / 0.9024 (0 / 25) | Highest AUPRC (+1.73 pp vs susieR), +8.2 pp Cov vs susieR; lowest recall |
-| Pure-noise, invariance and halved-or-doubled-setting checks (new functions) | — | 0 / 65 structureless; 8/8 exact 0.0 (incl. 10-locus 1000G ins perm 0.0) | dAUPRC at most 0.0010; recall moves by 1 of 20 causals |
-
-APSIDAL 0.16.0 replaces the legacy variational IBSS stack with a unified causal-block Bayesian engine (retiring over 9,100 lines across five legacy modules, reducing total package source lines from 17,307 to 13,122, cutting Python AST numeric literals from 5,695 to 3,960, and reducing open sensitive constants from 33 to 8 with zero sensitivity cliffs). On paired single-hardware benchmarks against APSIDAL 0.14.1, v0.16.0 raises causal recall across every fine-mapping regime (+6.0 to +51.5 percentage points across all seven 4-split families) and lifts AUPRC by +23% to +52% on admixed AMR, disjoint N=251, moderate-SNR, allele-flip, and Finnish panels. On real GWAS loci, gold recovery rises from 13/17 (76.5%) to 16/17 (94.1%) on the open benchmark (asthma, Crohn's disease, prostate cancer, and type 2 diabetes) and from 17/21 to 19/21 on a separate 21-locus panel (GLGC lipids, rheumatoid arthritis, and coronary artery disease; 19 to 21 of 21 across 6 independent seeds). On 360 multi-signal colocalization pairs, AUROC jumps +23.61 percentage points (0.6568 to 0.8929; paired bootstrap 95% CI +17.37 to +29.62 pp; 35 to 75 of 180 true calls at PP.H4 >= 0.50 with 1 false call, and 29 to 34 of 180 at PP.H4 >= 0.80 with 0 false calls) with 0/1,250 false H3 calls across all colocalization null banks (down from 30/1,250 in v0.14.1) and exact 0.0 trait-swap symmetry (max |delta PP.H4| = 1.4e-17). Full multi-suite peak RAM drops 23.9% by median (700.1 to 532.5 MiB; mean 692.1 to 532.9 MiB), while preserving 0/1,414 pure fine-mapping nulls, 0/1,250 colocalization H3 nulls, and 0.0 exact permutation and sign-flip drift.
-
-### v0.16.0 Highlights: Unified Causal-Block Engine vs APSIDAL 0.14.1 (Paired Single-Hardware)
-
-| Benchmark | APSIDAL 0.14.1 | APSIDAL 0.16.0 | Delta |
-|---|---:|---:|---:|
-| Open-suite OOS AMR AUPRC (Pow) | 0.2152 (0.5667) | 0.3267 (0.7333) | +51.8% AUPRC (+16.7 pp Pow) |
-| Open-suite disjoint N=251 AUPRC (Pow) | 0.2991 (0.6667) | 0.4432 (0.9333) | +48.2% AUPRC (+26.7 pp Pow) |
-| Open-suite 1% allele-flip AUPRC | 0.3470 | 0.4441 | +28.0% AUPRC |
-| Open-suite large p=1,400 matched AUPRC (Cov / Pow) | 0.2759 (0.9189 / 0.7556) | 0.3102 (0.9750 / 0.8667) | Wins AUPRC (+12.4%), Cov (+5.6 pp), Pow (+11.1 pp) |
-| Real GWAS gold recall (open 17 loci) | 0.7647 (13 / 17) | 0.9412 (16 / 17) | +17.65 pp (+3 gold loci) |
-| Real GWAS gold recall (separate 21 loci) | 17 / 21 (81.0%) | 19 / 21 (90.5%) | +2 gold loci (19 to 21 across 6 seeds) |
-| Mismatched Finnish 200-locus stress AUPRC (Cov / Pow) | 0.2294 (0.9557 / 0.3810) | 0.2912 (0.9908 / 0.6316) | +26.9% AUPRC, +3.5 pp Cov, +25.1 pp Pow |
-| Moderate-SNR 120-locus AUPRC (Cov / Pow) | 0.2651 (0.9524 / 0.5433) | 0.3745 (0.9774 / 0.7600) | +41.3% AUPRC, +21.7 pp Pow |
-| 1000G Finnish 1-outlier / 3-outlier AUPRC | 0.1953 / 0.1773 | 0.2886 / 0.2421 | +47.8% / +36.6% AUPRC (+6.4 pp 3-out Cov) |
-| 4-split OOS Finnish S2b AUPRC (Cov / Pow) | 0.2340 (0.9484 / 0.4139) | 0.2868 (0.9731 / 0.5861) | +22.6% AUPRC, +17.2 pp Pow |
-| 4-split cross-ancestry S3 Pow (AUPRC / Cov) | 0.2761 (0.2630 / 0.9241) | 0.7910 (0.2158 / 0.8952) | +51.5 pp Pow (-4.7 pp AUPRC, 0 zero-output) |
-| 360-pair multi-signal colocalization AUROC | 0.6568 | 0.8929 | +23.61 pp (95% CI +17.4 to +29.6 pp; 34 TP, 0 FP at 0.80) |
-| Single-signal high-LD OOS coloc AUROC (H3 FPR at 0.8) | 0.9856 (16.7%) | 0.9467 (10.0%) | -3.9 pp AUROC, -6.7 pp H3 FPR at 0.8 |
-| Full multi-suite peak RSS (1t, 3x same-VM mean) | 692.1 MiB (median 700.1 MiB) | 532.9 MiB (median 532.5 MiB) | -23.9% median / -23.0% mean |
-| Full multi-suite runtime (1t, 3x same-VM mean) | 80.53 s (median 83.03 s) | 403.28 s (median 399.99 s) | 4.82x median / 5.01x mean (MCMC trade for recall and RAM) |
-| Pure nulls across all 5 null classes | 0 / 1,414 FM; 30 / 1,250 coloc H3 | 0 / 1,414 FM; 0 / 1,250 coloc H3 | 0 FP; 0.0 perm/sign/trait-swap drift; 6-seed: 0.0136% PIP flips on 1000G (1/30 CS), 0.0538% on real GWAS (8/21 CS) |
-
-**Honest tradeoffs in v0.16.0:** Multi-chain causal-block MCMC with tiled spectral background inference is slower than single-pass variational IBSS (full multi-suite 1-thread median runtime 83.03 s to 399.99 s [4.82x]; 4-split 2,292-locus 4-thread runtime 229.80 s to 1100.83 s [4.79x]; sparse 50,000-variant 4-thread median runtime 8.48 s to 27.60 s [3.26x] with peak RAM 405.7 to 628.6 MiB; 10,000-variant genotype matrix 4-thread median runtime 1.57 s to 8.98 s [5.71x] with peak RAM 293.2 to 367.0 MiB), while lowering full multi-suite peak memory by 23.9% (median 700.1 to 532.5 MiB). Under extreme LD mismatch or high SNR, wider calibrated credible sets trade some single-SNP PIP concentration for substantially higher recall (S1_matched AUPRC 0.5021 to 0.4999 at +9.5 pp recall; S1b_k12 AUPRC 0.6274 to 0.5823 at +18.1 pp recall and +4.0 pp coverage; S2c high-N AUPRC 0.4807 to 0.4081 at +7.8 pp recall and +4.6 pp coverage; S3 cross-ancestry AUPRC 0.2630 to 0.2158 at +51.5 pp recall; S4 corrupt AUPRC 0.4657 to 0.4412 at +6.0 pp recall; EUR 3-outlier AUPRC 0.3592 to 0.3235; real GWAS median CS size 3 to 9 and cohort PIP rank correlation 0.5171 to 0.3662 for 13/17 to 16/17 open-suite and 17/21 to 19/21 on the separate 21-locus panel). On single-signal colocalization benchmarks, AUROC trades modestly (open-suite OOS 0.9856 to 0.9467 with H3 FPR at 0.80 lowered from 16.7% to 10.0%; synthetic suite3_60 0.8933 to 0.8111; sample-overlap rho=0.5 1.0000 to 0.9969) while 360-pair multi-signal colocalization rises +23.61 pp (0.6568 to 0.8929). Under dense high-heritability polygenic stress (not pure nulls, which remain 0/1,414 fine-mapping and 0/1,250 colocalization H3 pairs), false-positive counts rise modestly (S5f 5/200 to 18/200; polygenic-mismatch 672 bank 32/672 to 92/672; open-suite stress_4 7/50 to 12/50 with 0 PIP>0.9 vs 1 in v0.14.1; synthetic AR inflated overlap coloc 0/250 to 2/250 H4 with 0/250 H3, and 0/150 to 3/150 on inf150). By default, v0.16.0 searches up to 12 causal signals per region (Kmax = 12, versus unbounded IBSS in v0.14.1), so regions with more than 12 independent causal variants recover fewer signals than v0.14.1 (in a small simulation, none at 30 or more, where v0.14.1 finds 85 of 90). On open-suite high-LD OOS colocalization, wrong H4 calls at 0.80 drop from 5 to 3 while wrong calls at 0.50 rise from 10 to 12; under extreme 50:1 uneven sample sizes, 4 of 10 loci rank a high-N neighbor first while retaining 10/10 coverage and 0/20 inversions at 10:1 and 20:1.
-
-APSIDAL 0.14.1 refines v0.14.0's implicit lossless Householder spectral compression with Higham's float64 inner-product rounding bound (`min(1e-12, 64 * eps * sqrt(p))`) and per-variant inconsistency isolation, enabling automatic activation on standard `np.corrcoef` and `X.T @ X / n` correlation matrices (2.66x faster on p = 1,400 flipped-duplicate matrices with 0.0 max PIP drift), cutting full multi-suite peak memory a further 10.8% (778.0 MiB to 694.0 MiB, 36.3% below v0.11.0), and speeding up the 2,292-locus 4-split benchmark 1.09x with 100% identical accuracy across all seven families and all five null classes.
-
-### v0.14.1 Highlights: Pure-Lossless Float64 Activation, Peak-RAM Drop & Exact Parity (3x Same-VM Interleaved)
-
-| Benchmark | APSIDAL 0.14.0 | APSIDAL 0.14.1 | Delta |
-|---|---:|---:|---:|
-| Float64 `np.corrcoef` p=1,400 flipped-dup runtime (1t, 3x median) | 0.423 s | 0.159 s | 2.66x faster (-62.4%, max dPIP 0.0) |
-| Float64 `np.corrcoef` p=1,400 flipped-dup peak RSS (1t, 3x median) | 235.2 MiB | 219.3 MiB | -15.9 MiB |
-| Full multi-suite runtime (1t, 3x same-VM median) | 75.72 s | 71.59 s | -4.13 s (-5.5%, 0 primary diffs) |
-| Full multi-suite peak RSS (1t, 3x same-VM median) | 778.0 MiB | 694.0 MiB | -84.0 MiB (-10.8% vs 0.14.0) |
-| Pooled 4-split total runtime (4 threads, 2,292 loci) | 244.33 s | 224.25 s | 1.09x faster (all 7 families identical) |
-| Sparse 50,000-variant runtime (4t, 3x median) | 3.298 s | 3.242 s | -0.056 s (parity) |
-| Sparse 50,000-variant peak RSS (4t, 3x median) | 699.0 MiB | 698.7 MiB | -0.3 MiB (parity) |
-| Single-signal high-LD OOS coloc (AUROC) | 0.9856 | 0.9856 | +0.0000 (0 diffs) |
-| Coloc nulls (970 pairs: 120 H0-H2, 500 NullOv, 200 Spikes, 100 sim-LD + 50 real-LD swaps) | 1 / 970 (0/100 sim, 1/50 real-LD) | 1 / 970 (0/100 sim, 1/50 real-LD) | Identical (0 extra FPs) |
-
-### Fine-Mapping Benchmarks (v0.14.0 == v0.11.0 Exact Lossless Parity Across 1,092 Signal + 1,200 Null Loci)
-
-### Fine-Mapping vs Incumbents on v2 Validation Split (1,073 Cases, 41 Loci)
-
-FINEMAP 1.4.2 was evaluated on the first 15 loci per suite due to runtime. All other methods ran on all 1,073 cases.
-
-| Method | Matched AUPRC | Matched Cov | K=12 Recall | OOS Cov | OOS AUPRC | Cross-Anc Cov | Corrupt Cov | Null Mean FPR | Polygenic FPR |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **APSIDAL 0.14.1** | 0.474 | 0.970 | 0.806 | 0.937 | 0.346 | 1.000 | 0.983 | 0.000 | 0.000 |
-| APSIDAL 0.10.0 | 0.474 | 0.970 | 0.806 | 0.930 | 0.299 | 0.889 | 0.966 | 0.000 | 0.000 |
-| APSIDAL 0.9.0 | 0.474 | 0.970 | 0.806 | 0.930 | 0.299 | 0.889 | 0.966 | 0.000 | 0.000 |
-| APSIDAL 0.6.0 | 0.474 | 0.970 | 0.800 | 0.942 | 0.285 | 1.000 | 0.966 | 0.000 | 0.000 |
-| APSIDAL 0.3.1 | 0.461 | 0.969 | 0.756 | 0.944 | 0.190 | 0.889 | 0.968 | 0.000 | 0.000 |
-| SuSiE-RSS 0.14.2 (L=10) | 0.448 | 0.887 | 0.594 | 0.138 | 0.058 | 0.069 | 0.128 | 0.163 | 0.960 |
-| SuSiE-RSS + estimate_s_rss | 0.448 | 0.887 | 0.611 | 0.210 | 0.113 | 0.083 | 0.102 | 0.167 | 0.960 |
-| SuSiE-RSS + kriging QC + est_s | 0.448 | 0.887 | 0.611 | 0.212 | 0.115 | 0.085 | 0.181 | 0.160 | 0.960 |
-| FINEMAP 1.4.2 (15/suite) | 0.453 | 0.944 | 0.667 | 0.268 | 0.113 | 0.107 | 0.095 | 0.389 | 0.800 |
-
-### Paired Quality Breakthrough: APSIDAL 0.10.0 to 0.11.0 (4-Split Pooled & Mismatched Stress)
-
-Measured fresh on all four open 1000G splits (`dev_odd` to `blind_v3`), mismatched-LD stress banks, uneven-N meta-analysis, V2G-EB, and all five null classes (206/206 native and 205+1 pure-Python tests pass).
-
-| Regime / Metric | v0.10.0 | APSIDAL 0.11.0 | Notes |
-|---|---:|---:|---|
-| S1 matched AUPRC (Cov / Pow) | 0.493 (0.968 / 0.756) | 0.502 (0.978 / 0.765) | +0.009 AUPRC, +1.0 pp Cov |
-| S1b dense K=12 AUPRC (Cov / Pow) | 0.628 (0.929 / 0.767) | 0.627 (0.926 / 0.765) | Hold within 0.0012 |
-| S2a OOS split AUPRC (Cov / Pow) | 0.303 (0.961 / 0.614) | 0.341 (0.952 / 0.619) | +12.5% AUPRC; zero-PIP 3 to 0 |
-| S2b OOS Finnish AUPRC (Cov / Pow) | 0.187 (0.930 / 0.408) | 0.233 (0.948 / 0.414) | +24.8% AUPRC, +1.9 pp Cov |
-| S2c OOS high-N AUPRC (Cov / Pow) | 0.409 (0.923 / 0.806) | 0.477 (0.929 / 0.800) | +16.4% AUPRC, +0.6 pp Cov |
-| S3 cross-ancestry AUPRC (Cov / Pow) | 0.134 (0.878 / 0.276) | 0.263 (0.924 / 0.276) | +96.8% AUPRC, +4.6 pp Cov; z0 41 to 2 |
-| S4 allele flips/outliers AUPRC (Pow) | 0.442 (0.840) | 0.465 (0.847) | +0.023 AUPRC, Cov 0.927 |
-| Finnish 200-locus OOS stress AUPRC (Cov) | 0.137 (0.902) | 0.225 (0.956) | +64.3% AUPRC; erased causals 31 to 18 |
-| Low-n ref n=100 AUPRC (Cov) | 0.255 (0.971) | 0.316 (0.970) | +24.2% AUPRC (Pow 0.558 to 0.550) |
-| Low-n ref n=251 AUPRC (Cov) | 0.403 (1.000) | 0.429 (0.989) | +6.4% AUPRC |
-| Moderate-SNR K=1..4 AUPRC (Pow / Cov) | 0.254 (0.537 / 0.946) | 0.265 (0.543 / 0.952) | +4.2% AUPRC, +0.7 pp Pow, +0.6 pp Cov |
-| Uneven-N meta dev/even matched AUPRC | 0.089 / 0.077 | 0.386 / 0.399 | 5-cohort nested (Cov 0.91/0.93; OOS split +113-203%, FIN even +12%) |
-| Real GWAS 21-gold mean PIP (med CS) | 0.371 (4) | 0.465 (3) | +25% mean PIP (SORT1/TM6SF2->1.0; rec 18->17) |
-| V2G-EB real-GWAS Top-1 (18 suites) | 0.745 | 0.766 | 17/18 suites up; 0/180 chromatin flips |
-| Polygenic x mismatch stress (672 loci) | 36 | 35 | Paired blind_v3 bank (mis6 29 to 28); original 672 bank 50 to 49; t3 28/33 hold |
-| Pure nulls S5a-e (1,000) / S5f (200) | 0 / 5 | 0 / 5 | Paired 0/500 NullOv, 0/100 role-swap, 0/5 50k |
-
-On real 1000G odd-chromosome loci with injected z-score outliers, isolated null outliers stay at 0/60 (9 SD and 20 SD) and Finnish 1-outlier AUPRC rises 0.142 to 0.187 (Cov 0.916 to 0.917), while multi-outlier coverage trades off modestly (EUR 1-outlier Cov 0.949 to 0.920, EUR 3-outlier Cov 0.957 to 0.911 / AUPRC 0.392 to 0.338, Finnish 3-outlier Cov 0.923 to 0.865).
-
-### Prior v0.10.0 Open-Tier Benchmark (Scored Once on Final v0.10.0 Candidate; blind Held Out)
-
-Development of v0.10.0 used only `dev_odd`, `blind_even`, `blind_v2`, `blind_v3`, and synthetic stress tests; this open-tier suite ran once on the final candidate (3x interleaved same-container: 134.66 s to 126.72 s, ratio 0.941x). True nulls stay 0/150; polygenic stress stays 7/50.
-
-| Regime / Metric | v0.9.0 | APSIDAL 0.10.0 | Notes |
-|---|---:|---:|---|
-| Large matched p=1,400 AUPRC (Cov / Pow) | 0.279 (0.919 / 0.756) | 0.279 (0.919 / 0.756) | 15 loci, 45 causals (exact parity) |
-| Disjoint reference n=251 AUPRC (Cov / Pow) | 0.229 (0.909 / 0.667) | 0.229 (0.909 / 0.667) | 10/11 covered (exact parity) |
-| Disjoint reference n=100 AUPRC (Cov / Pow) | 0.277 (1.000 / 0.533) | 0.277 (1.000 / 0.533) | 8/8 covered (exact parity) |
-| Finnish vs non-Finnish AUPRC (Cov / Pow) | 0.051 (1.000 / 0.467) | 0.051 (1.000 / 0.467) | 7/7 covered (delta -0.0003) |
-| Out-of-sample AMR admixed AUPRC (Cov / Pow) | 0.186 (0.895 / 0.567) | 0.186 (0.895 / 0.567) | 17/19 covered (exact parity) |
-| 1% allele flips AUPRC (Covered / Total CS) | 0.351 (12/14) | 0.351 (12/14) | 12/15 recalled (exact parity) |
-| High-LD OOS coloc AUROC (False H4 > 0.8) | 0.987 (5) | 0.987 (5) | 30/30 H4 at 0.5 (exact parity) |
-| Overlap OOS coloc AUROC (Suite 3, 60 pairs) | 0.891 | 0.891 | 0.940 coloc.abf (H3>0.5: 10/30) |
-| Real GWAS gold recall (17 loci) | 0.824 (14/17) | 0.824 (14/17) | Top-1: 4; med CS 16 (exact parity) |
-| Real GWAS median PIP Spearman | 0.530 | 0.530 | Cohort 1 vs Cohort 2 (delta -7.5e-8) |
-| True-null false CSs (150 blocks) | 0 | 0 | 0/50 x 3 regimes |
-
-### Eight-Split Consistency: APSIDAL 0.10.0 vs v0.9.0 (8,584 Cases)
-
-Across all 8 splits (8,584 cases; baseline v0.9.0), total synthetic nulls hold at 20/2,400 (S5c 0/400), mean OOS AUPRC holds at 0.298 (untouched v4 to v7: 0.2897), and 8-split S2b power holds at 0.399.
-
-| Split (Loci) | Matched AUPRC | K=12 Recall | OOS Cov | OOS AUPRC | Cross-Anc Cov | Outlier AUROC | Null Hits / 300 |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Odd dev (33) | 0.492 (v0.9.0: 0.492) | 0.794 (v0.9.0: 0.794) | 0.930 (v0.9.0: 0.930) | 0.320 (v0.9.0: 0.320) | 0.864 (v0.9.0: 0.864) | 1.000 (v0.9.0: 1.000) | 1 (v0.9.0: 1) |
-| Even reg (33) | 0.542 (v0.9.0: 0.542) | 0.722 (v0.9.0: 0.722) | 0.941 (v0.9.0: 0.941) | 0.280 (v0.9.0: 0.280) | 0.905 (v0.9.0: 0.905) | 0.999 (v0.9.0: 0.999) | 1 (v0.9.0: 1) |
-| Split v2 (41) | 0.474 (v0.9.0: 0.474) | 0.806 (v0.9.0: 0.806) | 0.930 (v0.9.0: 0.930) | 0.299 (v0.9.0: 0.299) | 0.889 (v0.9.0: 0.889) | 1.000 (v0.9.0: 1.000) | 0 (v0.9.0: 0) |
-| Split v3 (48) | 0.468 (v0.9.0: 0.468) | 0.744 (v0.9.0: 0.744) | 0.947 (v0.9.0: 0.947) | 0.322 (v0.9.0: 0.322) | 0.857 (v0.9.0: 0.857) | 1.000 (v0.9.0: 1.000) | 4 (v0.9.0: 4) |
-| Split v4 (48) | 0.439 (v0.9.0: 0.439) | 0.683 (v0.9.0: 0.683) | 0.919 (v0.9.0: 0.919) | 0.272 (v0.9.0: 0.272) | 0.813 (v0.9.0: 0.813) | 1.000 (v0.9.0: 1.000) | 3 (v0.9.0: 3) |
-| Split v5 (48) | 0.450 (v0.9.0: 0.450) | 0.722 (v0.9.0: 0.722) | 0.941 (v0.9.0: 0.941) | 0.321 (v0.9.0: 0.321) | 0.667 (v0.9.0: 0.667) | 1.000 (v0.9.0: 1.000) | 1 (v0.9.0: 1) |
-| Split v6 (47) | 0.491 (v0.9.0: 0.491) | 0.767 (v0.9.0: 0.767) | 0.918 (v0.9.0: 0.918) | 0.268 (v0.9.0: 0.268) | 0.920 (v0.9.0: 0.920) | 1.000 (v0.9.0: 1.000) | 6 (v0.9.0: 6) |
-| Split v7 (48) | 0.459 (v0.9.0: 0.459) | 0.689 (v0.9.0: 0.689) | 0.878 (v0.9.0: 0.878) | 0.298 (v0.9.0: 0.298) | 0.750 (v0.9.0: 0.750) | 1.000 (v0.9.0: 1.000) | 4 (v0.9.0: 4) |
-
-### Targeted Robustness, Invariance & Variational-Bound Benchmarks (v0.9.0 vs APSIDAL 0.10.0)
-
-| Benchmark | v0.9.0 | APSIDAL 0.10.0 | Notes |
-|---|---:|---:|---|
-| Partial-activation ELBO excess (I4) | 0.000 | 0.000 | -0.235 below marginal; dense & FactoredLD |
-| Low-rank FactoredLD near-span max dELBO | 0.000 | 0.000 | Exact 5.68e-14 (0/220 exceed > 1e-6) |
-| Scaled-projector R2=cR perm max dPIP | 0.000 | 0.000 | Exact Fisher-orthogonal shrink |
-| Real 1000G sparse p=3,300 vs dense dPIP | 0.000 | 0.000 | Exact 8.89e-13 (0/4 CS diffs, 20/20 TP) |
-| Equicorrelated m=59 perm max dPIP | 0.000 | 0.000 | Exact O(m)-invariant Matérn-3/2 pool |
-| Saturated PP.H4=1.0 role-swap dSNP | 0.000 | 0.000 | Non-saturating log-odds + tie avg |
-| Annotation 1e5 scale max dPIP | 0.000 | 0.000 | Exact 7.98e-14 (unit-invariant EM) |
-| Cross-ancestry null S5c FP (400 loci, 8 splits) | 0 | 0 | 0/50 on all 8 splits |
-| Polygenic x mismatch FP (600 loci, Gate 9) | 32 | 32 | Held-out 672: 60 to 60 |
-| Inflated-overlap coloc null FP (500 pairs) | 3 | 3 | -93% vs v0.4.1 (45/500) |
-| Single-SNP coloc spike grid FP (380 loci) | 0 | 0 | 0/190 matched + 0/190 OOS n=300 |
-| Near-identity LD C2c (eye / eps=1e-11) | 12 / 12 | 12 / 12 | 2,592 sweep: 2289 to 2289, 0 FP |
-| Dense signal ceiling C2a k=12 z=6 recall | 0.417 | 0.417 | 1.000 coverage |
-| Dense signal ceiling C2b k=25 recall (75) | 53 | 53 | Coverage 1.000 (sampled-LD locus) |
-| Dense signal ceiling C2b k=50 recall (150) | 100 | 100 | Coverage 1.000 |
-| Indefinite-LD null FP (300 loci, -0.02..-0.50) | 0 | 0 | Exact Weyl 1.0 bound; TP 273 to 273 |
-| Mixed isolated-variant ECE (500 loci) | 0.126 | 0.126 | 0.1256 to 0.1256; 0/100 null FP |
-| Both-orders paired-role coloc null FP (100 pairs) | 0 | 0 | Max swap diff 4.07e-19 |
-
-### Colocalization, Multi-Ancestry, and External V2G (v2 Split & K562)
-
-| Task / Metric | APSIDAL 0.10.0 | APSIDAL 0.9.0 | coloc.abf 5.2.3 | coloc.susie 5.2.3 |
-|---|---:|---:|---:|---:|
-| Balanced H3 vs H4 AUROC (FPR) | 1.000 (0.000) | 1.000 (0.000) | 1.000 (0.000) | 1.000 (0.000) |
-| Multi-signal K=2 vs K=2 AUROC (H4 TPR) | 1.000 (1.000) | 1.000 (1.000) | 0.827 (0.267) | 1.000 (0.933) |
-| Sample overlap rho=0.5 H3 vs H4 AUROC (FPR) | 1.000 (0.000) | 1.000 (0.000) | 1.000 (0.000) | 1.000 (0.000) |
-| Out-of-sample LD H3 vs H4 AUROC (FPR) | 1.000 (0.000) | 1.000 (0.000) | 1.000 (0.000) | 0.804 (0.650) |
-| 4-trait exact cluster accuracy | 1.000 | 1.000 | — | — |
-| EB prior shift pi4 sparse to dense | 0.060 to 0.635 | 0.060 to 0.635 | — | — |
-
-On `dev_odd`, OOS colocalization `S7d` holds 1.000 (`blind_even` 0.973, `blind_v2` 1.000); 3-vs-3 colocalization (40 seeds) gives 0/40 FP at r=0.44 and r=0.72. Open CRISPRi K562 holds 0.435 (distance-only), 0.519 (with chromatin), and 0.468 (all-genes chromatin; Fulco 2019: 0.472).
-
-On v2 multi-ancestry loci (EUR, AFR, EAS), APSIDAL 0.10.0 achieves 0.978 coverage and 0.848 AUPRC; masked EAS/AFR recovery is 17/18 each. Informative annotations add +0.131 AUPRC while shuffled annotations correlate at 1.0000.
-
-### Real Public GWAS and GTEx v8 Validation (1000G N=503 LD)
-
-We evaluated GLGC lipids (N up to 1,320,016), rheumatoid arthritis (N=97,173), coronary artery disease (N=1,165,690), height (N=1,597,374), type 1 diabetes (N=457,695), and ulcerative colitis (N=417,932) paired with 1000 Genomes EUR LD (N=503) and GTEx v8 eQTLs (45 non-CAD loci plus 4 CAD loci).
-
-| Split / Method | Median CS / Locus | Gold-Variant Recall | V2G Top-1 | V2G Top-3 | Real Null FPR |
-|---|---:|---:|---:|---:|---:|
-| v2 split (16 loci, 62 nulls) — **APSIDAL 0.10.0** | 1.0 | 0.667 | 0.813 | 1.000 | 0.000 |
-| v2 split — APSIDAL 0.9.0 | 1.0 | 0.667 | 0.813 | 1.000 | 0.000 |
-| v2 split — SuSiE-RSS 0.14.2 / + est_s | 5.5 / 5.5 | 0.500 / 0.667 | — | — | 0.000 |
-| v2 split — Nearest TSS | — | — | 0.563 | 0.875 | — |
-| Even reg (15 loci, 31 nulls) — **APSIDAL 0.10.0** | 1.0 | 0.818 | 0.800 | 1.000 | 0.000 |
-| Even reg — APSIDAL 0.9.0 | 1.0 | 0.818 | 0.800 | 1.000 | 0.000 |
-| Even reg — SuSiE-RSS 0.14.2 / + est_s | 8.0 / 9.0 | 0.455 / 0.545 | — | — | 0.000 |
-| Even reg — Nearest TSS | — | — | 0.933 | 1.000 | — |
-| Odd dev (14 loci, 24 nulls) — **APSIDAL 0.10.0** | 1.0 | 0.900 | 0.857 | 1.000 | 0.000 |
-| Odd dev — APSIDAL 0.9.0 | 1.0 | 0.900 | 0.857 | 1.000 | 0.000 |
-| Odd dev — SuSiE-RSS 0.14.2 / + est_s | 6.5 / 9.0 | 0.700 / 0.900 | — | — | 0.000 |
-| Odd dev — Nearest TSS | — | — | 0.714 | 0.929 | — |
-
-Across all 117 real GWAS null blocks, APSIDAL 0.10.0 flags 0 loci (0.000 FPR). Pooled Internal-27 gold recall holds at 22/27; live end-to-end V2G Top-1 holds at 37/45 (Top-3 stays 45/45; standalone Open Targets L2G holds 304/436 Top-1, 0.720 AUPRC).
-
-Adding GLGC East Asian and African cohorts places 11/15 validated variants in a CS jointly (13/15 EUR alone), sharpening SORT1 (0.290 to 0.998, CS 4 to 1), HMGCR (0.923 to 0.999), and HNF1A (0.446 to 0.823).
-
-### Cold-Cache Runtime Scaling (8 CPU Threads, Paired Same-Container)
-
-Runs compare live v0.9.0 and v0.10.0 in fresh child subprocesses with cleared caches and no bytecode cache (`-B`). Real 1000G rows report 3x paired means and 50,000-variant matrix-free rows report 3x fresh paired means (all 3 runs retained). Peak RSS is read directly from `/proc/self/status` `VmHWM`.
-
-| Benchmark Locus (Runs) | v0.9.0 | APSIDAL 0.10.0 | Ratio | Peak RSS (VmHWM) |
-|---|---:|---:|---:|---:|
-| Locus p=542 (3x mean) | 0.080 s | 0.081 s | 1.019x | — |
-| Locus p=1500 (3x mean) | 0.438 s | 0.456 s | 1.042x | — |
-| Locus p=3000 (3x mean) | 1.993 s | 1.951 s | 0.979x | 521.4 MiB |
-| FactoredLD 50,000 n=250 (3x paired) | 0.965 s | 0.930 s | 0.964x | 726.7 MiB |
-| FactoredLD 50,000 n=2,504 (3x paired) | 11.665 s | 11.860 s | 1.017x | 4188.0 MiB |
-| Sparse banded 50,000 bw=10 (3x paired) | 12.067 s | 3.992 s | 0.331x | 523.2 MiB |
-
-Peak RSS is 521.4 MiB (p=3,000), 1003.1 MiB (p=5,000 AR(1), 5.89 s cold, 1.16 s warm), and 523.2 MiB (-37.5%) at sparse p=50,000. Full 1,073-case suites (v3 to v7, 3x interleaved) run 0.990x to 1.014x vs v0.9.0 (mean 1.001x).
-
-Order-invariant `link_genes()` (21x paired medians, 1 thread) runs 35.20 ms matrix GRN (vs 35.19 ms) and 34.16 ms DF GRN (vs 34.17 ms).
+- **Fine-mapping (`finemap`, `finemap_batch`):** Dynamic sum-of-single-effects solver with spectral noise modeling, variant-order invariance, Bayesian allele-flip and outlier repair (`flip_prob`, `outlier_prob`), and empirical-Bayes functional priors in `finemap_batch`.
+- **Multi-ancestry fine-mapping (`finemap_multi_ancestry`):** Shared causal-variant inference across ancestries with per-ancestry spectral mismatch modeling, correlated heterogeneous effect priors, and optional variant masks for ancestry-specific alleles.
+- **Colocalization (`coloc`, `coloc_batch`, `coloc_multi`):** Empirical-Bayes colocalization that learns prior probabilities jointly across loci without fixed defaults, estimates overlap (`rho_overlap`) from whitened residuals, and computes overlap-adjusted all-pairs Bayes factors.
+- **Variant-to-gene linking (`link_genes`):** Links PIP-weighted credible sets to genes using TSS distance decay, gene-body, exon, and coding annotations, eQTL colocalization, and optional regulatory inputs.
+- **Accelerated execution:** Multi-threaded OpenMP kernels (bit-identical across thread counts) for fine-mapping and colocalization, with automatic NumPy fallback and optional PyTorch CUDA eigendecomposition for large loci.
